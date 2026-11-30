@@ -135,6 +135,8 @@ allow=gsm
 rtpstart=10000
 rtpend=10099
 rtptimeout=60
+; Keep the NAT pinhole open even when we are not sending audio
+rtpkeepalive=1
 rtpholdtimeout=300
 
 ; Security
