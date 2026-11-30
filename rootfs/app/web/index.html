@@ -1017,11 +1017,27 @@
                             <h4 style="margin: 0 0 5px 0; color: #333;">Voicemail Detection (AMD)</h4>
                             <p style="margin: 0; font-size: 14px; color: #666;">
                                 Automatically detect if a call goes to voicemail or is answered by a human.
-                                <br><span style="color: #dc3545;">Note: This adds ~2-5 seconds delay before audio plays.</span>
+                                <br><span style="color: #dc3545;">Note: The message starts about 1 second after the person says hello.</span>
                             </p>
                         </div>
                         <label class="toggle-switch" style="position: relative; display: inline-block; width: 60px; height: 34px;">
                             <input type="checkbox" id="amd-enabled" onchange="saveCallSettings()" style="opacity: 0; width: 0; height: 0;">
+                            <span style="position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #ccc; transition: .4s; border-radius: 34px;"></span>
+                        </label>
+                    </div>
+
+                    <!-- Leave message on voicemail toggle -->
+                    <div id="vm-leave-row" style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 15px; padding-bottom: 15px; border-bottom: 1px solid #eee;">
+                        <div>
+                            <h4 style="margin: 0 0 5px 0; color: #333;">Leave Message on Voicemail</h4>
+                            <p style="margin: 0; font-size: 14px; color: #666;">
+                                When voicemail is detected, wait for the beep and leave the full message.
+                                Turn off to hang up without leaving a message.
+                                <br><span style="color: #888;">Requires Voicemail Detection (AMD).</span>
+                            </p>
+                        </div>
+                        <label class="toggle-switch" style="position: relative; display: inline-block; width: 60px; height: 34px;">
+                            <input type="checkbox" id="voicemail-leave-message" onchange="saveCallSettings()" style="opacity: 0; width: 0; height: 0;">
                             <span style="position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #ccc; transition: .4s; border-radius: 34px;"></span>
                         </label>
                     </div>
@@ -3130,6 +3146,11 @@ function exportGroupCSV(groupName) {
                 if (amdCheckbox) {
                     amdCheckbox.checked = data.amd_enabled !== false; // Default to true
                 }
+                const vmCheckbox = document.getElementById('voicemail-leave-message');
+                if (vmCheckbox) {
+                    vmCheckbox.checked = data.voicemail_leave_message !== false; // Default to true
+                }
+                updateVoicemailRow();
 
                 // Display default caller ID
                 const callerIdDisplay = document.getElementById('default-caller-id-display');
@@ -3147,14 +3168,23 @@ function exportGroupCSV(groupName) {
             }
         }
 
+        function updateVoicemailRow() {
+            // The voicemail option only applies when AMD is on
+            const amd = document.getElementById('amd-enabled');
+            const row = document.getElementById('vm-leave-row');
+            if (amd && row) row.style.opacity = amd.checked ? '1' : '0.5';
+        }
+
         async function saveCallSettings() {
             try {
                 const amdEnabled = document.getElementById('amd-enabled').checked;
+                const vmLeave = document.getElementById('voicemail-leave-message').checked;
+                updateVoicemailRow();
 
                 const response = await fetch(`${API_URL}/api/settings/call`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ amd_enabled: amdEnabled })
+                    body: JSON.stringify({ amd_enabled: amdEnabled, voicemail_leave_message: vmLeave })
                 });
 
                 if (response.ok) {

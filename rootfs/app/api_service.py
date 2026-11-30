@@ -1552,6 +1552,7 @@ Setvar: PHONE_NUMBER={phone_number}
 Setvar: PRE_MESSAGE_DELAY={pre_message_delay}
 Setvar: CUSTOM_CALLERID={caller_id}
 Setvar: AMD_ENABLED={1 if amd_enabled else 0}
+Setvar: VOICEMAIL_LEAVE_MESSAGE={1 if is_voicemail_message_enabled() else 0}
 """
     
     # Log the actual call file content
@@ -1877,6 +1878,7 @@ Setvar: CALL_DIRECTION={direction}
 Setvar: PRE_MESSAGE_DELAY={pre_message_delay}
 Setvar: CUSTOM_CALLERID={caller_number or ''}
 Setvar: AMD_ENABLED={1 if amd_enabled else 0}
+Setvar: VOICEMAIL_LEAVE_MESSAGE={1 if is_voicemail_message_enabled() else 0}
 """
 
         logger.info(f"📡 Channel: {channel}")
@@ -3200,6 +3202,10 @@ async def get_call_settings():
         amd_row = cursor.fetchone()
         amd_enabled = amd_row[0].lower() == 'true' if amd_row else True  # Default to True
 
+        cursor.execute('SELECT value FROM settings WHERE key = ?', ('voicemail_leave_message',))
+        vm_row = cursor.fetchone()
+        voicemail_leave_message = vm_row[0].lower() == 'true' if vm_row else True  # Default to True
+
         # Get default caller ID from DIDs
         cursor.execute('SELECT phone_number FROM dids WHERE is_default = 1 LIMIT 1')
         did_row = cursor.fetchone()
@@ -3209,6 +3215,7 @@ async def get_call_settings():
 
         return {
             "amd_enabled": amd_enabled,
+            "voicemail_leave_message": voicemail_leave_message,
             "default_caller_id": default_caller_id
         }
 
@@ -3235,6 +3242,18 @@ async def update_call_settings(request: dict):
                     updated_at = CURRENT_TIMESTAMP
             ''', (amd_value,))
             logger.info(f"✅ AMD enabled set to: {amd_value}")
+
+        # Update "leave message on voicemail" setting if provided
+        if 'voicemail_leave_message' in request:
+            vm_value = 'true' if request['voicemail_leave_message'] else 'false'
+            cursor.execute('''
+                INSERT INTO settings (key, value, updated_at)
+                VALUES ('voicemail_leave_message', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = CURRENT_TIMESTAMP
+            ''', (vm_value,))
+            logger.info(f"✅ Leave message on voicemail set to: {vm_value}")
 
         conn.commit()
         conn.close()
@@ -3301,6 +3320,21 @@ async def update_setting(key: str, request: dict):
 
 
 
+
+
+def is_voicemail_message_enabled():
+    """When AMD detects voicemail: True = wait for the beep and leave the message, False = hang up."""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('SELECT value FROM settings WHERE key = ?', ('voicemail_leave_message',))
+        row = cursor.fetchone()
+        conn.close()
+        if row:
+            return row[0].lower() == 'true'
+        return True  # Default: leave the message
+    except Exception:
+        return True
 
 
 def is_amd_enabled():
