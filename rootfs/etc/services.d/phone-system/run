@@ -46,35 +46,76 @@ if ! printf '%s' "$RECORDING_EXTENSION" | grep -Eq '^[0-9]{1,6}$'; then
 fi
 RECORDING_PASSWORD=$(bashio::config 'recording_password')
 
-# Set timezone
+# Set timezone. Everything time-related (scheduled calls, call history, CDR
+# records, callback expiry) uses this one timezone so times line up.
+# Priority: the add-on `timezone` option > Home Assistant's own timezone
+# (Settings -> System -> General) > UTC.
 TIMEZONE=$(bashio::config 'timezone')
-if [ -n "$TIMEZONE" ] && [ "$TIMEZONE" != "null" ]; then
+TIMEZONE_SOURCE="add-on option"
+if [ -z "$TIMEZONE" ] || [ "$TIMEZONE" = "null" ]; then
+    TIMEZONE=$(bashio::info.timezone 2>/dev/null || true)
+    TIMEZONE_SOURCE="Home Assistant system setting"
+fi
+if [ -n "$TIMEZONE" ] && [ "$TIMEZONE" != "null" ] && [ -f "/usr/share/zoneinfo/$TIMEZONE" ]; then
     export TZ="$TIMEZONE"
-    bashio::log.info "Timezone set to: ${TIMEZONE}"
-    # Also set for Asterisk
     echo "$TIMEZONE" > /etc/timezone
     ln -sf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime 2>/dev/null || true
+    bashio::log.info "Timezone set to: ${TIMEZONE} (from ${TIMEZONE_SOURCE})"
 else
-    bashio::log.info "Using default timezone (UTC)"
+    if [ -n "$TIMEZONE" ] && [ "$TIMEZONE" != "null" ]; then
+        bashio::log.warning "Unknown timezone '${TIMEZONE}' - falling back to UTC"
+    fi
+    export TZ="UTC"
+    bashio::log.info "Using timezone UTC"
 fi
+
+# Recordings folder (recordings + cached TTS audio). Must be under /data,
+# /share or /media so it survives restarts; anything else falls back to the
+# default. Keep this logic in sync with resolve_recordings_path() in api_service.py.
+RECORDINGS_PATH=$(bashio::config 'recordings_path')
+if [ -z "$RECORDINGS_PATH" ] || [ "$RECORDINGS_PATH" = "null" ]; then
+    RECORDINGS_PATH="/data/recordings"
+fi
+RECORDINGS_PATH=$(realpath -m "$RECORDINGS_PATH" 2>/dev/null || echo "$RECORDINGS_PATH")
+case "$RECORDINGS_PATH" in
+    *..*)
+        bashio::log.warning "recordings_path '${RECORDINGS_PATH}' may not contain '..' - using /data/recordings"
+        RECORDINGS_PATH="/data/recordings"
+        ;;
+    /data|/share|/media) RECORDINGS_PATH="${RECORDINGS_PATH}/recordings" ;;
+    /data/*|/share/*|/media/*) ;;
+    *)
+        bashio::log.warning "recordings_path '${RECORDINGS_PATH}' is not under /data, /share or /media - using /data/recordings"
+        RECORDINGS_PATH="/data/recordings"
+        ;;
+esac
 
 # Create directories
 mkdir -p /var/spool/asterisk/outgoing
-mkdir -p /data/recordings
+mkdir -p /var/spool/asterisk/tmp
+mkdir -p "$RECORDINGS_PATH"
 mkdir -p /data/database
 
-# Symlink custom sounds to persistent storage so recordings survive restarts
-# Remove existing directory if it exists (not a symlink)
-if [ -d "/var/lib/asterisk/sounds/custom" ] && [ ! -L "/var/lib/asterisk/sounds/custom" ]; then
-    # Move any existing files to persistent storage
-    cp -a /var/lib/asterisk/sounds/custom/* /data/recordings/ 2>/dev/null || true
-    rm -rf /var/lib/asterisk/sounds/custom
+# Asterisk plays sounds from /var/lib/asterisk/sounds/custom; point it at the
+# persistent recordings folder.
+SOUNDS_LINK="/var/lib/asterisk/sounds/custom"
+if [ -d "$SOUNDS_LINK" ] && [ ! -L "$SOUNDS_LINK" ]; then
+    # First start: move anything already in the image dir to persistent storage
+    cp -a "$SOUNDS_LINK"/. "$RECORDINGS_PATH"/ 2>/dev/null || true
+    rm -rf "$SOUNDS_LINK"
 fi
-# Create symlink if it doesn't exist
-if [ ! -L "/var/lib/asterisk/sounds/custom" ]; then
-    ln -sf /data/recordings /var/lib/asterisk/sounds/custom
-    bashio::log.info "Linked /var/lib/asterisk/sounds/custom -> /data/recordings for persistence"
+if [ -L "$SOUNDS_LINK" ]; then
+    OLD_TARGET=$(readlink "$SOUNDS_LINK")
+    if [ "$OLD_TARGET" != "$RECORDINGS_PATH" ] && [ -d "$OLD_TARGET" ]; then
+        # recordings_path changed: copy existing recordings over (never overwrite,
+        # never delete the old folder) so nothing goes missing.
+        bashio::log.info "recordings_path changed: copying recordings from ${OLD_TARGET} to ${RECORDINGS_PATH}"
+        cp -an "$OLD_TARGET"/. "$RECORDINGS_PATH"/ 2>/dev/null || true
+    fi
 fi
+ln -sfn "$RECORDINGS_PATH" "$SOUNDS_LINK"
+chown -R asterisk:asterisk "$RECORDINGS_PATH" 2>/dev/null || true
+bashio::log.info "Recordings folder: ${RECORDINGS_PATH} (linked from ${SOUNDS_LINK})"
 
 # Generate Asterisk sip.conf
 bashio::log.info "Generating Asterisk configuration..."
@@ -187,7 +228,7 @@ if [ "$SIP_ENABLED" = "true" ]; then
         echo ""
     } >> /etc/asterisk/sip.conf
     bashio::log.info "✓ SIP trunk configured (user: ${SIP_USER})"
-    bashio::log.info "  Registration string: ${REG_STRING}"
+    bashio::log.info "  Registration: ${SIP_USER}:********@${SIP_HOST}:${SIP_PORT}"
 else
     bashio::log.warning "SIP trunk disabled - enable in configuration to make calls"
 fi
@@ -213,7 +254,10 @@ unanswered=yes
 usegmtime=no
 loguniqueid=yes
 loguserfield=yes
-accountlogs=yes
+; Each outbound call uses its call_id as the CDR account code (that is how the
+; API matches results to calls), so per-account log files would mean one CSV
+; file per call. Everything goes to Master.csv only.
+accountlogs=no
 EOF
 
 bashio::log.info "✓ CDR configured"

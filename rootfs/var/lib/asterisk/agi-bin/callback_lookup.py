@@ -74,7 +74,7 @@ def get_db_connection():
             audio_file TEXT NOT NULL,
             broadcast_id TEXT NOT NULL,
             broadcast_name TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT (datetime('now','localtime')),
             expires_at TIMESTAMP,
             enabled INTEGER DEFAULT 1
         )
