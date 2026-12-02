@@ -1,12 +1,14 @@
 {
   "domain": "advanced_phone_system",
   "name": "Advanced Phone System",
-  "codeowners": ["@btzll1412"],
+  "codeowners": [
+    "@btzll1412"
+  ],
   "config_flow": false,
   "dependencies": [],
   "documentation": "https://github.com/btzll1412/ha-advanced-phone-system",
   "integration_type": "service",
-  "iot_class": "calculated",
+  "iot_class": "local_polling",
   "requirements": [],
-  "version": "1.0.0"
+  "version": "1.2.0"
 }

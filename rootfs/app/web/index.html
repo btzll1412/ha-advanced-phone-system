@@ -538,6 +538,7 @@
                     <div class="form-group">
                         <label>Date & Time *</label>
                         <input type="datetime-local" id="call-schedule-time">
+                        <small style="color: #666;" class="schedule-tz-hint">Times use the phone system's timezone</small>
                     </div>
 
                     <div class="form-group">
@@ -693,6 +694,7 @@
                         <div class="form-group">
                             <label>Date & Time *</label>
                             <input type="datetime-local" id="broadcast-schedule-time">
+                        <small style="color: #666;" class="schedule-tz-hint">Times use the phone system's timezone</small>
                         </div>
 
                         <div class="form-group">
@@ -1634,10 +1636,7 @@
 
             // Set default datetime to now + 1 hour
             if (enabled && !document.getElementById('call-schedule-time').value) {
-                const now = new Date();
-                now.setHours(now.getHours() + 1);
-                now.setMinutes(0);
-                document.getElementById('call-schedule-time').value = now.toISOString().slice(0, 16);
+                document.getElementById('call-schedule-time').value = defaultScheduleTime();
             }
         }
 
@@ -1649,10 +1648,7 @@
 
             // Set default datetime to now + 1 hour
             if (enabled && !document.getElementById('broadcast-schedule-time').value) {
-                const now = new Date();
-                now.setHours(now.getHours() + 1);
-                now.setMinutes(0);
-                document.getElementById('broadcast-schedule-time').value = now.toISOString().slice(0, 16);
+                document.getElementById('broadcast-schedule-time').value = defaultScheduleTime();
             }
         }
 
@@ -1905,21 +1901,25 @@
 
         list.innerHTML = data.active_calls.map(call => {
             const statusColors = {
+                'queued': '#6c757d',
                 'initiated': '#ffc107',
                 'ringing': '#17a2b8',
                 'answered': '#28a745',
-                'human_answered': '#28a745',  // ← ADD
-                'voicemail': '#ff6b6b',       // ← ADD
-                'uncertain': '#ffc107'        // ← ADD
+                'retrying': '#fd7e14',
+                'human_answered': '#28a745',
+                'voicemail': '#ff6b6b',
+                'uncertain': '#ffc107'
             };
-            
+
             const statusLabels = {
+                'queued': '⏳ Queued',
                 'initiated': 'Dialing',
                 'ringing': 'Ringing',
                 'answered': 'In Progress',
-                'human_answered': '✅ Human',      // ← ADD
-                'voicemail': '📧 Voicemail',       // ← ADD
-                'uncertain': '❓ Uncertain'        // ← ADD
+                'retrying': `🔁 Retrying (attempt ${(call.attempts || 0) + 1})`,
+                'human_answered': '✅ Human',
+                'voicemail': '📧 Voicemail',
+                'uncertain': '❓ Uncertain'
             };
             
             return `
@@ -2216,6 +2216,69 @@
             }
         }
 
+        // ---- System defaults from the add-on Configuration tab ----
+        // The scheduler runs in the phone system's timezone (the add-on
+        // `timezone` option, or Home Assistant's timezone), so schedule
+        // times are shown and pre-filled in that timezone, not the browser's.
+        let systemTimezone = null;
+
+        function formatInTimezone(date, timeZone) {
+            // "sv-SE" formats as "YYYY-MM-DD HH:MM", which maps onto datetime-local
+            try {
+                const text = new Intl.DateTimeFormat('sv-SE', {
+                    timeZone: timeZone || undefined,
+                    year: 'numeric', month: '2-digit', day: '2-digit',
+                    hour: '2-digit', minute: '2-digit', hour12: false
+                }).format(date);
+                return text.replace(' ', 'T').slice(0, 16);
+            } catch (e) {
+                const pad = n => String(n).padStart(2, '0');
+                return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+            }
+        }
+
+        function defaultScheduleTime() {
+            // Next full hour from now, in the phone system's timezone
+            const value = formatInTimezone(new Date(Date.now() + 60 * 60 * 1000), systemTimezone);
+            return value.slice(0, 14) + '00';
+        }
+
+        async function loadSystemDefaults() {
+            try {
+                const [settingsRes, statusRes] = await Promise.all([
+                    fetch(`${API_URL}/api/settings/call`),
+                    fetch(`${API_URL}/api/status`)
+                ]);
+                if (settingsRes.ok) {
+                    const data = await settingsRes.json();
+                    const t = data.call_timing || {};
+                    const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = v; };
+                    setVal('call-retries', t.max_retries);
+                    setVal('call-pre-delay', t.pre_message_delay);
+                    setVal('call-ring-time', t.max_ring_time);
+                    setVal('broadcast-pre-delay', t.pre_message_delay);
+                    setVal('broadcast-ring-time', t.max_ring_time);
+                    if (data.max_concurrent_calls) {
+                        const bc = document.getElementById('broadcast-concurrent');
+                        if (bc) {
+                            bc.max = data.max_concurrent_calls;
+                            bc.value = Math.min(parseInt(bc.value) || data.max_concurrent_calls, data.max_concurrent_calls);
+                        }
+                    }
+                }
+                if (statusRes.ok) {
+                    const status = await statusRes.json();
+                    systemTimezone = status.timezone || null;
+                    document.querySelectorAll('.schedule-tz-hint').forEach(el => {
+                        el.textContent = `Times are in the phone system's timezone (${systemTimezone || 'UTC'})`;
+                    });
+                }
+            } catch (error) {
+                console.error('Error loading system defaults:', error);
+            }
+        }
+
+        loadSystemDefaults();
         loadDashboard();
 
         setInterval(() => {

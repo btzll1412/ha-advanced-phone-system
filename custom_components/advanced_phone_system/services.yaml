@@ -1,245 +1,326 @@
 make_call:
-  name: Make Call
-  description: Make a phone call with TTS or recording
+  name: Make call
+  description: Call a phone number and play a TTS message or a recording. Returns the call_id (use response_variable) - the
+    outcome arrives later as the phone_system_call_ended event.
   fields:
     phone_number:
-      name: Phone Number
-      description: Phone number to call (E.164 format, e.g., +1234567890)
+      name: Phone number
+      description: Number to call (10+ digits; a 10-digit number is dialled as +1). 2-4 digits calls an internal extension.
       required: true
-      example: "+1234567890"
+      example: '+12125551234'
       selector:
         text:
     tts_text:
-      name: TTS Text
-      description: Text to speak via text-to-speech
+      name: TTS text
+      description: Text to speak via text-to-speech.
       required: false
-      example: "This is a test call from Home Assistant"
+      example: This is a test call from Home Assistant
       selector:
         text:
           multiline: true
     recording_file:
-      name: Recording File
-      description: Name of pre-recorded audio file (without path)
+      name: Recording file
+      description: Name of an uploaded recording (without path), used instead of TTS.
       required: false
-      example: "alert.wav"
+      example: alert.wav
       selector:
         text:
     caller_id:
       name: Caller ID
-      description: Caller ID to display
+      description: Caller ID to display. Leave empty to use the default DID from the dashboard Settings tab.
       required: false
-      example: "Home Assistant"
+      example: '+12125550000'
       selector:
         text:
-    max_retries:
-      name: Max Retries
-      description: Maximum number of retry attempts
+    max_ring_time: &id001
+      name: Max ring time
+      description: Seconds to let the phone ring on each attempt before giving up. Leave empty to use the add-on default.
+        (call_timing.max_ring_time)
       required: false
-      default: 3
+      example: 45
+      selector:
+        number:
+          min: 10
+          max: 120
+          mode: box
+          unit_of_measurement: s
+    max_retries: &id002
+      name: Max retries
+      description: Extra attempts if nobody answers, the line is busy or the call fails. 0 = try once. Leave empty to use
+        the add-on default. (call_timing.max_retries)
+      required: false
+      example: 2
       selector:
         number:
           min: 0
           max: 10
-
-create_broadcast:
-  name: Create Broadcast
-  description: Send a message to multiple phone numbers
-  fields:
-    name:
-      name: Broadcast Name
-      description: Name for this broadcast
-      required: true
-      example: "Emergency Alert"
-      selector:
-        text:
-    phone_numbers:
-      name: Phone Numbers
-      description: List of phone numbers to call
+          mode: box
+    retry_delay: &id003
+      name: Retry delay
+      description: Seconds to wait between attempts. Leave empty to use the add-on default. (call_timing.retry_delay)
       required: false
-      example: ["+1234567890", "+1234567891"]
-      selector:
-        object:
-    group_name:
-      name: Group Name
-      description: Name of saved contact group
-      required: false
-      example: "Family"
-      selector:
-        text:
-    tts_text:
-      name: TTS Text
-      description: Text to speak via text-to-speech
-      required: false
-      example: "This is an emergency broadcast"
-      selector:
-        text:
-          multiline: true
-    recording_file:
-      name: Recording File
-      description: Name of pre-recorded audio file
-      required: false
-      example: "emergency.wav"
-      selector:
-        text:
-    caller_id:
-      name: Caller ID
-      description: Caller ID to display
-      required: false
-      example: "Emergency Services"
-      selector:
-        text:
-    concurrent_calls:
-      name: Concurrent Calls
-      description: Maximum simultaneous calls
-      required: false
-      default: 5
+      example: 60
       selector:
         number:
-          min: 1
-          max: 20
-
+          min: 10
+          max: 3600
+          mode: box
+          unit_of_measurement: s
+    pre_message_delay: &id004
+      name: Pre-message delay
+      description: Seconds of silence after the call is answered before the message plays. Leave empty to use the add-on default.
+        (call_timing.pre_message_delay)
+      required: false
+      example: 1
+      selector:
+        number:
+          min: 0
+          max: 10
+          mode: box
+          unit_of_measurement: s
+    amd: &id005
+      name: Voicemail detection (AMD)
+      description: Detect whether a person or a voicemail answered. Leave unset to use the dashboard's Call Settings toggle.
+      required: false
+      selector:
+        boolean:
+    leave_voicemail: &id006
+      name: Leave message on voicemail
+      description: 'When voicemail is detected: on = wait for the beep and leave the message, off = hang up. Leave unset to
+        use the dashboard''s Call Settings toggle.'
+      required: false
+      selector:
+        boolean:
+    tag: &id007
+      name: Tag
+      description: Your own label for this call. It is included in every phone_system_call_* event so automations can tell
+        calls apart.
+      required: false
+      example: water_leak_alert
+      selector:
+        text:
 call_with_sensor:
-  name: Call with Sensor Data
-  description: Make a call with dynamic sensor values in message
+  name: Call with sensor data
+  description: Call a phone number and speak a templated message (entity states are filled in at call time). Returns the call_id
+    (use response_variable) - the outcome arrives later as the phone_system_call_ended event.
   fields:
     phone_number:
-      name: Phone Number
-      description: Phone number to call
+      name: Phone number
+      description: Number to call.
       required: true
-      example: "+1234567890"
+      example: '+12125551234'
       selector:
         text:
     message:
-      name: Message Template
-      description: Message with sensor templates
+      name: Message template
+      description: Message with templates.
       required: true
-      example: "Temperature is {{ states('sensor.temperature') }} degrees"
+      example: Temperature is {{ states('sensor.temperature') }} degrees
       selector:
         text:
           multiline: true
     caller_id:
       name: Caller ID
-      description: Caller ID to display
+      description: Caller ID to display. Leave empty to use the default DID from the dashboard Settings tab.
       required: false
-      example: "Home Alert"
+      example: '+12125550000'
       selector:
         text:
-    max_retries:
-      name: Max Retries
-      description: Maximum number of retry attempts
-      required: false
-      default: 3
-      selector:
-        number:
-          min: 0
-          max: 10
-
-broadcast_with_sensor:
-  name: Broadcast with Sensor Data
-  description: Send a broadcast with dynamic sensor values in message to multiple phone numbers
-  fields:
-    name:
-      name: Broadcast Name
-      description: Name for this broadcast
-      required: true
-      example: "Weather Alert"
-      selector:
-        text:
-    phone_numbers:
-      name: Phone Numbers
-      description: List of phone numbers to call
-      required: false
-      example: ["+1234567890", "+1234567891"]
-      selector:
-        object:
-    group_name:
-      name: Group Name
-      description: Name of saved contact group
-      required: false
-      example: "Family"
-      selector:
-        text:
-    message:
-      name: Message Template
-      description: Message with sensor templates (supports Home Assistant entity states)
-      required: true
-      example: "Alert! Temperature is {{ states('sensor.temperature') }} degrees. Humidity is {{ states('sensor.humidity') }} percent."
-      selector:
-        text:
-          multiline: true
-    caller_id:
-      name: Caller ID
-      description: Caller ID to display
-      required: false
-      example: "Weather Service"
-      selector:
-        text:
-    concurrent_calls:
-      name: Concurrent Calls
-      description: Maximum simultaneous calls
-      required: false
-      default: 5
-      selector:
-        number:
-          min: 1
-          max: 20
-
+    max_ring_time: *id001
+    max_retries: *id002
+    retry_delay: *id003
+    pre_message_delay: *id004
+    amd: *id005
+    leave_voicemail: *id006
+    tag: *id007
 call_extension:
-  name: Call Extension
-  description: Call an internal SIP extension (e.g., an Algo speaker) and play a recording or TTS message. No AMD or callback is triggered — the audio plays as soon as the extension answers.
+  name: Call extension
+  description: Call an internal SIP extension (e.g. an Algo speaker) and play a recording or TTS message. No AMD or callback
+    - the audio plays as soon as the extension answers. Returns the call_id (use response_variable) - the outcome arrives
+    later as the phone_system_call_ended event.
   fields:
     extension:
-      name: Extension Number
-      description: Internal SIP extension number to call (2-4 digits, e.g., "100", "200")
+      name: Extension number
+      description: Internal SIP extension to call (2-4 digits).
       required: true
-      example: "200"
+      example: '200'
       selector:
         text:
     recording_file:
-      name: Recording File
-      description: Name of a pre-uploaded audio file to play (filename only, without path, e.g., "alert.wav")
+      name: Recording file
+      description: Name of an uploaded recording (filename only).
       required: false
-      example: "alert.wav"
+      example: alert.wav
       selector:
         text:
     tts_text:
-      name: TTS Message
-      description: Text to convert to speech and play on the extension
+      name: TTS message
+      description: Text to speak on the extension.
       required: false
-      example: "Motion detected at the front door"
+      example: Motion detected at the front door
       selector:
         text:
           multiline: true
     caller_id:
       name: Caller ID
-      description: Label shown as the caller on the extension display
+      description: Label shown as the caller on the extension display.
       required: false
-      example: "Home Assistant"
+      example: Home Assistant
       selector:
         text:
-
-create_group:
-  name: Create Contact Group
-  description: Create a new contact group
+    max_ring_time: *id001
+    max_retries: *id002
+    tag: *id007
+create_broadcast:
+  name: Create broadcast
+  description: Call many numbers (a list and/or a contact group) with the same message. Returns the broadcast_id; phone_system_call_ended
+    fires for every recipient and phone_system_broadcast_completed fires when the last call has finished.
   fields:
     name:
-      name: Group Name
-      description: Name for the contact group
+      name: Broadcast name
+      description: Name for this broadcast.
       required: true
-      example: "Family"
+      example: Emergency Alert
       selector:
         text:
     phone_numbers:
-      name: Phone Numbers
-      description: List of phone numbers in group
+      name: Phone numbers
+      description: List of numbers to call.
+      required: false
+      example:
+      - '+12125551234'
+      - '+12125551235'
+      selector:
+        object:
+    group_name:
+      name: Group name
+      description: Name of a saved contact group.
+      required: false
+      example: Family
+      selector:
+        text:
+    tts_text:
+      name: TTS text
+      description: Text to speak via text-to-speech.
+      required: false
+      example: This is an emergency broadcast
+      selector:
+        text:
+          multiline: true
+    recording_file:
+      name: Recording file
+      description: Name of an uploaded recording, used instead of TTS.
+      required: false
+      example: emergency.wav
+      selector:
+        text:
+    caller_id:
+      name: Caller ID
+      description: Caller ID to display. Leave empty to use the default DID from the dashboard Settings tab.
+      required: false
+      example: Emergency Services
+      selector:
+        text:
+    concurrent_calls: &id008
+      name: Concurrent calls
+      description: Maximum calls this broadcast runs at the same time. Can never exceed the add-on's max_concurrent_calls
+        (which is also the default).
+      required: false
+      example: 5
+      selector:
+        number:
+          min: 1
+          max: 20
+          mode: box
+    max_ring_time: *id001
+    max_retries: *id002
+    retry_delay: *id003
+    pre_message_delay: *id004
+    amd: *id005
+    leave_voicemail: *id006
+    tag: *id007
+broadcast_with_sensor:
+  name: Broadcast with sensor data
+  description: Broadcast a templated TTS message (entity states are filled in once, when the broadcast starts).
+  fields:
+    name:
+      name: Broadcast name
+      description: Name for this broadcast.
       required: true
-      example: ["+1234567890", "+1234567891"]
+      example: Weather Alert
+      selector:
+        text:
+    phone_numbers:
+      name: Phone numbers
+      description: List of numbers to call.
+      required: false
+      example:
+      - '+12125551234'
+      - '+12125551235'
+      selector:
+        object:
+    group_name:
+      name: Group name
+      description: Name of a saved contact group.
+      required: false
+      example: Family
+      selector:
+        text:
+    message:
+      name: Message template
+      description: Message with templates.
+      required: true
+      example: Alert! Temperature is {{ states('sensor.temperature') }} degrees.
+      selector:
+        text:
+          multiline: true
+    caller_id:
+      name: Caller ID
+      description: Caller ID to display. Leave empty to use the default DID from the dashboard Settings tab.
+      required: false
+      example: Weather Service
+      selector:
+        text:
+    concurrent_calls: *id008
+    max_ring_time: *id001
+    max_retries: *id002
+    retry_delay: *id003
+    pre_message_delay: *id004
+    amd: *id005
+    leave_voicemail: *id006
+    tag: *id007
+create_group:
+  name: Create contact group
+  description: Create a new contact group.
+  fields:
+    name:
+      name: Group name
+      description: Name for the contact group.
+      required: true
+      example: Family
+      selector:
+        text:
+    contacts:
+      name: Contacts
+      description: List of {name, phone_number} entries.
+      required: false
+      example:
+      - name: Mom
+        phone_number: '+12125551234'
+      selector:
+        object:
+    phone_numbers:
+      name: Phone numbers
+      description: Plain list of numbers (older format; use contacts to include names).
+      required: false
+      example:
+      - '+12125551234'
       selector:
         object:
     caller_id:
-      name: Default Caller ID
-      description: Default caller ID for this group
+      name: Default caller ID
+      description: Caller ID used when broadcasting to this group.
       required: false
-      example: "Family Alert"
+      example: Family Alert
       selector:
         text:

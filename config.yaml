@@ -1,5 +1,5 @@
 name: "Advanced Phone System"
-version: "1.1.1"
+version: "1.2.0"
 slug: "advanced_phone_system"
 description: "Professional VoIP phone system with automation and broadcast capabilities"
 url: "https://github.com/btzll1412/ha-advanced-phone-system"
@@ -45,15 +45,22 @@ options:
     username: "admin"
     password: "admin"
   tts_engine: "google_translate"
-  # Recordings are stored under /data (persistent add-on storage). This default
-  # matches where the service actually writes; /share is not mapped into the
-  # container, so a /share path would silently fail.
+  tts_entity: ""
+  tts_cache_days: 7
+  # Recordings and cached TTS audio. Must be under /data (private add-on
+  # storage, included in backups), /share or /media.
   recordings_path: "/data/recordings"
   max_concurrent_calls: 5
+  call_timing:
+    max_ring_time: 45
+    max_retries: 2
+    retry_delay: 60
+    pre_message_delay: 1
   log_level: "info"
   recording_extension: "999"
   recording_password: "1234"
-  timezone: "America/New_York"
+  # Empty = use Home Assistant's timezone (Settings -> System -> General)
+  timezone: ""
   security:
     enabled: true
     max_failed_attempts: 3
@@ -84,9 +91,16 @@ schema:
     enabled: bool
     username: str?
     password: password?
-  tts_engine: list(google_translate|piper)?
+  tts_engine: list(google_translate|piper|home_assistant)?
+  tts_entity: str?
+  tts_cache_days: int(0,365)?
   recordings_path: str
   max_concurrent_calls: int(1,20)
+  call_timing:
+    max_ring_time: int(10,120)?
+    max_retries: int(0,10)?
+    retry_delay: int(10,3600)?
+    pre_message_delay: int(0,10)?
   log_level: list(debug|info|warning|error)
   recording_extension: str
   recording_password: password
@@ -99,6 +113,12 @@ schema:
       - str
     blocked_ips:
       - str
+# /share and /media are mapped so recordings_path can point there.
+map:
+  - share:rw
+  - media:rw
+# Restart the add-on automatically if the API stops answering.
+watchdog: "http://[HOST]:[PORT:8088]/health"
 homeassistant_api: true
 hassio_api: true
 hassio_role: default

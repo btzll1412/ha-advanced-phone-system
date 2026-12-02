@@ -15,13 +15,14 @@ import secrets
 import sqlite3
 import subprocess
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import List, Dict, Optional
 
 import aiofiles
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, UploadFile, File, Response, Cookie
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Response, Cookie
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from gtts import gTTS
@@ -85,12 +86,112 @@ def get_channel_string(direction: CallDirection, number: str) -> str:
         clean = number.lstrip('+')
         return f"SIP/trunk_main/{clean}"
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+# ============================================================================
+# ADD-ON OPTIONS
+# ============================================================================
+# Home Assistant writes the add-on's Configuration tab to this file. Options only
+# change when the add-on restarts, so they are read once at import time.
+CONFIG_FILE = "/data/options.json"
+
+
+def _read_options() -> dict:
+    try:
+        with open(CONFIG_FILE, 'r') as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _int_option(value, default: int, lo: int, hi: int) -> int:
+    """Parse an int option/request value, falling back to default and clamping."""
+    if value is None or value == "":
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, number))
+
+
+OPTIONS: dict = _read_options()
+
+# --- log_level -------------------------------------------------------------
+_LOG_LEVELS = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
+LOG_LEVEL_NAME = str(OPTIONS.get("log_level") or "info").lower()
+if LOG_LEVEL_NAME not in _LOG_LEVELS:
+    LOG_LEVEL_NAME = "info"
+
+logging.basicConfig(
+    level=_LOG_LEVELS[LOG_LEVEL_NAME],
+    format="%(asctime)s %(levelname)s %(message)s",
+)
 logger = logging.getLogger(__name__)
 
+# --- call_timing -----------------------------------------------------------
+# One source of truth for every outbound call (dashboard, API, HA services,
+# broadcasts and scheduled calls). Per-call values sent with a request still
+# win; anything left out falls back to these add-on defaults.
+_timing_opts = OPTIONS.get("call_timing") or {}
+CALL_TIMING = {
+    # Seconds to let the phone ring before giving up on an attempt (WaitTime).
+    "max_ring_time": _int_option(_timing_opts.get("max_ring_time"), 45, 10, 120),
+    # Extra attempts after the first one fails (MaxRetries).
+    "max_retries": _int_option(_timing_opts.get("max_retries"), 2, 0, 10),
+    # Seconds between attempts (RetryTime).
+    "retry_delay": _int_option(_timing_opts.get("retry_delay"), 60, 10, 3600),
+    # Seconds of silence after answer before the message plays.
+    "pre_message_delay": _int_option(_timing_opts.get("pre_message_delay"), 1, 0, 10),
+}
+
+# --- max_concurrent_calls --------------------------------------------------
+# Hard cap on outbound calls in progress at once, across single calls and all
+# broadcasts. Extra calls wait in a queue until a slot frees up.
+MAX_CONCURRENT_CALLS = _int_option(OPTIONS.get("max_concurrent_calls"), 5, 1, 20)
+
+# --- TTS -------------------------------------------------------------------
+TTS_ENGINE = str(OPTIONS.get("tts_engine") or "google_translate").lower()
+if TTS_ENGINE not in ("google_translate", "piper", "home_assistant"):
+    TTS_ENGINE = "google_translate"
+TTS_ENTITY = str(OPTIONS.get("tts_entity") or "").strip()
+if TTS_ENGINE == "piper" and not TTS_ENTITY:
+    TTS_ENTITY = "tts.piper"
+# Generated TTS audio older than this many days is deleted (0 = keep forever).
+TTS_CACHE_DAYS = _int_option(OPTIONS.get("tts_cache_days"), 7, 0, 365)
+
+# --- recordings_path -------------------------------------------------------
+# Must live in storage that survives restarts and is mapped into the add-on.
+ALLOWED_RECORDING_ROOTS = ("/data", "/share", "/media")
+DEFAULT_RECORDINGS_PATH = "/data/recordings"
+
+
+def resolve_recordings_path(value) -> str:
+    raw = str(value or DEFAULT_RECORDINGS_PATH).strip() or DEFAULT_RECORDINGS_PATH
+    if ".." in raw:
+        logger.warning(f"recordings_path '{raw}' may not contain '..'; using {DEFAULT_RECORDINGS_PATH}")
+        return DEFAULT_RECORDINGS_PATH
+    path = os.path.normpath(raw)
+    if not any(path == root or path.startswith(root + "/") for root in ALLOWED_RECORDING_ROOTS):
+        logger.warning(
+            f"recordings_path '{path}' is not under {', '.join(ALLOWED_RECORDING_ROOTS)}; "
+            f"using {DEFAULT_RECORDINGS_PATH}"
+        )
+        return DEFAULT_RECORDINGS_PATH
+    if path in ALLOWED_RECORDING_ROOTS:
+        # Never use the bare /data, /share or /media root as the recordings dir.
+        return path + "/recordings"
+    return path
+
+
+ADDON_VERSION = "1.2.0"
+
 # Initialize FastAPI
-app = FastAPI(title="Advanced Phone System API", version="1.1.0")
+app = FastAPI(title="Advanced Phone System API", version=ADDON_VERSION)
 
 
 # ============================================================================
@@ -133,13 +234,35 @@ def cleanup_expired_sessions():
         del active_sessions[token]
 
 
+def _check_basic_auth(header: str) -> bool:
+    """Accept HTTP Basic credentials matching the web_auth username/password.
+
+    The browser dashboard logs in with a session cookie, but machine clients
+    (the Home Assistant integration) have no cookie, so they send the same
+    credentials as an Authorization: Basic header instead.
+    """
+    if not header or not header.lower().startswith("basic "):
+        return False
+    try:
+        import base64
+        decoded = base64.b64decode(header[6:].strip()).decode("utf-8")
+        username, _, password = decoded.partition(":")
+    except Exception:
+        return False
+    username_ok = hmac.compare_digest(username, WEB_AUTH_USERNAME)
+    password_ok = hmac.compare_digest(password, WEB_AUTH_PASSWORD)
+    return username_ok and password_ok
+
+
 def check_auth(request: Request) -> bool:
-    """Check if request is authenticated"""
+    """Check if request is authenticated (session cookie or HTTP Basic)."""
     if not WEB_AUTH_ENABLED:
         return True
 
     session_token = request.cookies.get("session_token")
-    return is_valid_session(session_token)
+    if is_valid_session(session_token):
+        return True
+    return _check_basic_auth(request.headers.get("authorization", ""))
 
 
 # ============================================================================
@@ -283,10 +406,13 @@ async def auth_middleware(request: Request, call_next):
 
 
 # Configuration paths
-CONFIG_FILE = "/data/options.json"
 DB_PATH = "/data/database/phone_system.db"
 ASTERISK_SPOOL = "/var/spool/asterisk/outgoing"
-RECORDINGS_PATH = "/data/recordings"
+# Staging dir for call files: must be on the same filesystem as the spool so
+# the final os.rename() is atomic (Asterisk must never see a half-written file).
+ASTERISK_SPOOL_TMP = "/var/spool/asterisk/tmp"
+RECORDINGS_PATH = resolve_recordings_path(OPTIONS.get("recordings_path"))
+# Asterisk plays files from here; the startup script symlinks it to RECORDINGS_PATH.
 ASTERISK_SOUNDS = "/var/lib/asterisk/sounds/custom"
 # CDR file path
 CDR_FILE = "/var/log/asterisk/cdr-csv/Master.csv"
@@ -348,7 +474,11 @@ def get_db_connection():
 def init_database():
     """Initialize SQLite database"""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    
+
+    # A brand-new database is created with local-time defaults from the start,
+    # so it never needs the one-time UTC -> local conversion in migrate_database_v7.
+    is_new_database = not os.path.exists(DB_PATH)
+
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     
@@ -362,7 +492,7 @@ def init_database():
             status TEXT NOT NULL,
             audio_file TEXT,
             caller_id TEXT,
-            started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            started_at TIMESTAMP DEFAULT (datetime('now','localtime')),
             ended_at TIMESTAMP,
             duration INTEGER,
             group_name TEXT,
@@ -381,7 +511,7 @@ def init_database():
             completed INTEGER DEFAULT 0,
             failed INTEGER DEFAULT 0,
             in_progress INTEGER DEFAULT 0,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT (datetime('now','localtime')),
             completed_at TIMESTAMP,
             caller_id TEXT,
             audio_file TEXT
@@ -396,7 +526,7 @@ def init_database():
             audio_file TEXT NOT NULL,
             broadcast_id TEXT NOT NULL,
             broadcast_name TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT (datetime('now','localtime')),
             expires_at TIMESTAMP,
             enabled INTEGER DEFAULT 1
         )
@@ -407,7 +537,7 @@ def init_database():
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            updated_at TIMESTAMP DEFAULT (datetime('now','localtime'))
         )
     ''')
 
@@ -424,7 +554,7 @@ def init_database():
             name TEXT,
             description TEXT,
             is_default INTEGER DEFAULT 0,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP DEFAULT (datetime('now','localtime'))
         )
     ''')
 
@@ -434,7 +564,7 @@ def init_database():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT UNIQUE NOT NULL,
             caller_id TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP DEFAULT (datetime('now','localtime'))
         )
     ''')
     
@@ -471,7 +601,7 @@ def init_database():
             disposition TEXT,
             broadcast_id TEXT,
             recording_id TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT DEFAULT (datetime('now','localtime'))
         )
     ''')
 
@@ -493,13 +623,18 @@ def init_database():
             last_run TEXT,
             next_run TEXT,
             status TEXT DEFAULT 'pending',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            created_at TEXT DEFAULT (datetime('now','localtime')),
             is_broadcast INTEGER DEFAULT 0,
             concurrent_calls INTEGER DEFAULT 5,
             pre_message_delay INTEGER DEFAULT 1,
             max_ring_time INTEGER DEFAULT 45
         )
     ''')
+
+    if is_new_database:
+        cursor.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('timestamps_localtime', '1')"
+        )
 
     conn.commit()
     conn.close()
@@ -547,56 +682,79 @@ async def monitor_cdr():
 
 
 async def cleanup_stale_active_calls():
-    """Safety net: mark calls stuck in an active state as ended.
+    """Safety net: end calls stuck in an active state.
 
-    The dashboard derives "active" calls purely from call_history.status, and the
-    only path that normally clears them is the CDR watcher. If a CDR record is
-    ever missed (log rotation, module misconfig, an unmatched row) a call would
-    otherwise show as active forever with an ever-growing duration. This periodic
-    sweep bounds that failure mode:
-      - never-connected calls (initiated/ringing) older than RING_TIMEOUT become
-        'no_answer'
-      - answered calls older than MAX_CALL_DURATION become 'completed' (the CDR
-        normally clears these long before this catch-all fires)
+    Call outcomes normally come from Asterisk's CDR records. If one is ever
+    missed (log rotation, module misconfig, an unmatched row) a call would show
+    as active forever. This periodic sweep bounds that failure mode using each
+    call's own timing, so a call that is legitimately waiting to retry is never
+    cut short:
+      - an unanswered call (initiated/ringing/retrying) is ended as no_answer
+        once it has run longer than all its attempts could take
+        ((max_ring_time + retry_delay) x (max_retries + 1)) plus a grace period
+        and Asterisk no longer holds its call file
+      - an answered call older than MAX_CALL_DURATION is ended as answered
     """
-    RING_TIMEOUT_SECONDS = 120
+    GRACE_SECONDS = 120
     MAX_CALL_DURATION_SECONDS = 4 * 60 * 60  # 4 hours
 
     while True:
         try:
-            conn = get_db_connection()
-            cursor = conn.cursor()
-
-            cursor.execute('''
-                UPDATE call_history
-                SET status = 'no_answer',
-                    ended_at = CURRENT_TIMESTAMP
-                WHERE status IN ('initiated', 'ringing')
-                  AND (strftime('%s', 'now') - strftime('%s', started_at)) > ?
-            ''', (RING_TIMEOUT_SECONDS,))
-            ring_cleared = cursor.rowcount
-
-            cursor.execute('''
-                UPDATE call_history
-                SET status = 'completed',
-                    ended_at = CURRENT_TIMESTAMP
-                WHERE status = 'answered'
-                  AND (strftime('%s', 'now') - strftime('%s', started_at)) > ?
-            ''', (MAX_CALL_DURATION_SECONDS,))
-            answered_cleared = cursor.rowcount
-
-            conn.commit()
+            conn = get_db()
+            rows = conn.execute('''
+                SELECT call_id, status, started_at, max_ring_time, max_retries, retry_delay
+                FROM call_history
+                WHERE status IN ('initiated', 'ringing', 'retrying', 'answered')
+            ''').fetchall()
             conn.close()
 
-            if ring_cleared or answered_cleared:
-                logger.info(
-                    f"🧹 Stale-call sweep: cleared {ring_cleared} unanswered, "
-                    f"{answered_cleared} long-answered calls"
-                )
+            now = datetime.now()
+            ended = 0
+            for row in rows:
+                started = _parse_db_time(row["started_at"])
+                if started is None:
+                    continue
+                elapsed = (now - started).total_seconds()
+                if row["status"] == "answered":
+                    if elapsed > MAX_CALL_DURATION_SECONDS:
+                        ended += finalize_call(row["call_id"], "answered", error="stale: no CDR received")
+                    continue
+                budget = call_time_budget(
+                    row["max_ring_time"] or CALL_TIMING["max_ring_time"],
+                    row["max_retries"] if row["max_retries"] is not None else CALL_TIMING["max_retries"],
+                    row["retry_delay"] or CALL_TIMING["retry_delay"],
+                ) + GRACE_SECONDS
+                if elapsed <= budget:
+                    continue
+                # Asterisk still owns the call file -> it is still working on
+                # it; only force-end it if it is wildly overdue.
+                if call_file_pending(row["call_id"]) and elapsed <= budget * 3:
+                    continue
+                ended += finalize_call(row["call_id"], "no_answer",
+                                       error="timed out waiting for the call result")
+
+            if ended:
+                logger.info(f"🧹 Stale-call sweep: ended {ended} call(s) with no call record")
         except Exception as e:
             logger.error(f"Stale-call cleanup error: {e}")
 
         await asyncio.sleep(30)
+
+
+def cancel_orphaned_queued_calls():
+    """Calls still 'queued' at startup were waiting in memory when the add-on
+    stopped; they were never dialled, so close them out as cancelled."""
+    conn = get_db_connection()
+    try:
+        ids = [r[0] for r in conn.execute(
+            "SELECT call_id FROM call_history WHERE status = 'queued'"
+        ).fetchall()]
+    finally:
+        conn.close()
+    for call_id in ids:
+        finalize_call(call_id, "cancelled", error="add-on restarted before the call was dialled")
+    if ids:
+        logger.warning(f"Cancelled {len(ids)} queued call(s) left over from before the restart")
 
 
 async def process_cdr_record(row):
@@ -669,6 +827,12 @@ async def process_cdr_record(row):
                 if len(parts) >= 5:
                     amd_result = parts[4]
                 logger.info(f"📋 Parsed userfield: type={userfield_type}, caller={userfield_caller}, dest={userfield_dest}, ctx={userfield_context}, amd={amd_result}")
+
+        # Calls placed by this add-on carry their call_id as the CDR accountcode
+        # (Account: line in the call file) - an exact match, even when many
+        # calls to the same number run at once.
+        accountcode = (row[0] or "").strip()
+        matched_call = get_call_row(accountcode) if accountcode else None
 
         # Determine call type and direction
         call_type = "unknown"
@@ -780,8 +944,17 @@ async def process_cdr_record(row):
             billsec_int = 0
 
         # ✅ FIX: Get correct phone number from call_history if this is an outbound call
-        if context == "outbound-playback":
-            # Try to find the call in call_history by looking for recent calls
+        if matched_call is not None:
+            dest = matched_call["phone_number"]
+            caller_id = matched_call["caller_id"] or caller_id
+            source = "System"
+            if matched_call["direction"] == "internal":
+                call_type = direction = "internal"
+            else:
+                call_type = direction = "outbound"
+            extension = "broadcast" if matched_call["broadcast_id"] else (extension or "call")
+        elif context == "outbound-playback":
+            # Legacy call files (no Account code): guess from recent calls
             try:
                 conn_temp = sqlite3.connect(DB_PATH)
                 c_temp = conn_temp.cursor()
@@ -790,7 +963,7 @@ async def process_cdr_record(row):
                 c_temp.execute('''
                     SELECT call_id, phone_number, caller_id, status, started_at 
                     FROM call_history 
-                    WHERE started_at >= datetime('now', '-120 seconds')
+                    WHERE started_at >= datetime('now', 'localtime', '-120 seconds')
                     ORDER BY started_at DESC
                 ''')
                 all_recent = c_temp.fetchall()
@@ -833,10 +1006,17 @@ async def process_cdr_record(row):
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (uniqueid, caller_id, source, dest, context, channel, dst_channel,
               extension, call_type, direction, start, answer, end,
-              duration_int, billsec_int, disposition, None, None, amd_result or None))
+              duration_int, billsec_int, disposition,
+              matched_call["broadcast_id"] if matched_call is not None else None,
+              None, amd_result or None))
 
+        # rowcount 0 = this CDR was already imported (the whole CSV is re-read
+        # at startup); never apply the same attempt twice.
+        is_new_record = c.rowcount > 0
         conn.commit()
         conn.close()
+        if not is_new_record:
+            return
 
         # Log AMD result if available
         amd_info = f", AMD: {amd_result}" if amd_result else ""
@@ -852,7 +1032,12 @@ async def process_cdr_record(row):
         is_outbound_context = context in ("outbound-playback", "default", "internal", "from-asterisk")
         is_outbound_number = dest and len(dest) >= 10 and dest.isdigit()
 
-        if is_outbound_trunk_call or is_outbound_userfield or (is_outbound_context and is_outbound_number):
+        if matched_call is not None:
+            # Only real AMD verdicts; "DISABLED"/"N/A" mean AMD did not run.
+            amd_verdict = amd_result if amd_result in ("HUMAN", "MACHINE", "NOTSURE", "HANGUP") else None
+            _spawn(handle_call_attempt(accountcode, disposition, duration_int,
+                                       billsec_int, amd_verdict))
+        elif is_outbound_trunk_call or is_outbound_userfield or (is_outbound_context and is_outbound_number):
             logger.info(f"🔄 Updating call_history for outbound call to {dest}")
             update_call_history_from_cdr(dest, duration_int, billsec_int, disposition)
 
@@ -918,7 +1103,7 @@ def update_call_history_from_cdr(phone_number: str, duration: int, billsec: int,
             SET status = ?,
                 is_voicemail = ?,
                 duration = ?,
-                ended_at = CURRENT_TIMESTAMP
+                ended_at = datetime('now','localtime')
             WHERE id = (
                 SELECT id FROM call_history
                 WHERE (
@@ -1007,8 +1192,17 @@ async def startup_event():
     migrate_database_v6()
     logger.info("✓ Database migrated v6")
 
+    migrate_database_v7()
+    logger.info("✓ Database migrated v7")
+
+    cancel_orphaned_queued_calls()
+    sync_config_contact_groups()
+
     asyncio.create_task(monitor_cdr())
     logger.info("✓ CDR monitoring task started")
+
+    _spawn(tts_cache_cleanup_loop())
+    logger.info(f"✓ TTS cache cleanup task started (keep {TTS_CACHE_DAYS or 'forever'} days)")
 
     asyncio.create_task(cleanup_stale_active_calls())
     logger.info("✓ Stale-call cleanup task started")
@@ -1018,7 +1212,66 @@ async def startup_event():
 
     os.makedirs(RECORDINGS_PATH, exist_ok=True)
     os.makedirs(ASTERISK_SOUNDS, exist_ok=True)
-    logger.info("✓ API Service started")
+    logger.info(
+        f"✓ API Service started (v{ADDON_VERSION}, log level {LOG_LEVEL_NAME}, "
+        f"max {MAX_CONCURRENT_CALLS} concurrent calls, TTS {TTS_ENGINE}"
+        f"{' via ' + TTS_ENTITY if TTS_ENGINE != 'google_translate' else ''}, "
+        f"recordings in {RECORDINGS_PATH}, timing {CALL_TIMING})"
+    )
+
+
+def sync_config_contact_groups():
+    """Create/extend contact groups from the add-on's `contact_groups` option.
+
+    Additive only: missing groups are created, missing numbers are added and a
+    configured caller_id is applied. Nothing is ever removed, so groups and
+    contacts managed in the dashboard are safe. Groups with no numbers are
+    skipped (the option ships with an empty example "Family" group).
+    """
+    groups = OPTIONS.get("contact_groups") or []
+    if not isinstance(groups, list):
+        return
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            name = str(group.get("name") or "").strip()
+            numbers = [str(n).strip() for n in (group.get("numbers") or []) if str(n).strip()]
+            caller_id = str(group.get("caller_id") or "").strip() or None
+            if not name or not numbers:
+                continue
+            cursor.execute("SELECT id FROM contact_groups WHERE name = ?", (name,))
+            existing = cursor.fetchone()
+            if existing:
+                group_id = existing[0]
+                if caller_id:
+                    cursor.execute("UPDATE contact_groups SET caller_id = ? WHERE id = ?", (caller_id, group_id))
+            else:
+                cursor.execute(
+                    "INSERT INTO contact_groups (name, caller_id, created_at) VALUES (?, ?, ?)",
+                    (name, caller_id, local_now_str()),
+                )
+                group_id = cursor.lastrowid
+            cursor.execute("SELECT phone_number FROM group_members WHERE group_id = ?", (group_id,))
+            have = {normalize_phone_number(r[0]) for r in cursor.fetchall()}
+            added = 0
+            for number in numbers:
+                if normalize_phone_number(number) in have:
+                    continue
+                cursor.execute(
+                    "INSERT INTO group_members (group_id, phone_number, contact_name) VALUES (?, ?, ?)",
+                    (group_id, number, number),
+                )
+                have.add(normalize_phone_number(number))
+                added += 1
+            logger.info(f"✓ Contact group '{name}' synced from add-on config ({added} number(s) added)")
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Could not sync contact_groups from add-on config: {e}")
+    finally:
+        conn.close()
 
 def migrate_database_v2():
     """Add is_voicemail column to call_history"""
@@ -1101,7 +1354,7 @@ def migrate_database_v5():
                 audio_file TEXT NOT NULL,
                 broadcast_id TEXT NOT NULL,
                 broadcast_name TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_at TIMESTAMP DEFAULT (datetime('now','localtime')),
                 expires_at TIMESTAMP,
                 enabled INTEGER DEFAULT 1
             )
@@ -1130,9 +1383,112 @@ def migrate_database_v6():
     conn.close()
 
 
+# Columns added to call_history in v7 for per-call timing, retries, AMD and events.
+CALL_HISTORY_V7_COLUMNS = {
+    "result": "TEXT",            # answered / voicemail / no_answer / busy / failed / cancelled
+    "amd_status": "TEXT",        # HUMAN / MACHINE / NOTSURE / HANGUP (when AMD ran)
+    "attempts": "INTEGER DEFAULT 0",
+    "max_retries": "INTEGER",
+    "max_ring_time": "INTEGER",
+    "retry_delay": "INTEGER",
+    "pre_message_delay": "INTEGER",
+    "amd_enabled": "INTEGER",
+    "leave_voicemail": "INTEGER",
+    "tag": "TEXT",               # free-text label from the caller, echoed in events
+    "error": "TEXT",
+}
+
+# Timestamp columns that used to default to SQLite's CURRENT_TIMESTAMP (UTC).
+LOCALTIME_DEFAULT_COLUMNS = [
+    ("call_history", "started_at"),
+    ("broadcasts", "created_at"),
+    ("broadcast_callbacks", "created_at"),
+    ("settings", "updated_at"),
+    ("dids", "created_at"),
+    ("contact_groups", "created_at"),
+    ("call_records", "created_at"),
+    ("scheduled_calls", "created_at"),
+]
+
+# Every column that may hold a UTC timestamp written by versions before 1.2.0.
+LEGACY_UTC_COLUMNS = LOCALTIME_DEFAULT_COLUMNS + [
+    ("call_history", "ended_at"),
+    ("broadcasts", "completed_at"),
+]
+
+
+def migrate_database_v7():
+    """v1.2.0: per-call tracking columns + store every timestamp in local time.
+
+    Before 1.2.0 some timestamps were written in UTC (SQLite CURRENT_TIMESTAMP)
+    while others (CDR records, schedules, callbacks) used the add-on's local
+    timezone, so times on the dashboard and in the scheduler did not line up.
+    From 1.2.0 everything is stored in the configured local timezone:
+      * new databases get local-time column defaults (see init_database)
+      * existing databases keep their old UTC defaults (SQLite cannot alter a
+        column default), so an AFTER INSERT trigger converts any value that
+        equals the current UTC time - i.e. one that came from the old
+        default - to local time. Explicit local values never match, and when
+        the timezone is UTC the conversion is a no-op.
+      * existing rows are converted from UTC to local time exactly once.
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("PRAGMA table_info(call_history)")
+        existing = {col[1] for col in cursor.fetchall()}
+        for column, ddl in CALL_HISTORY_V7_COLUMNS.items():
+            if column not in existing:
+                cursor.execute(f"ALTER TABLE call_history ADD COLUMN {column} {ddl}")
+
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_call_history_status ON call_history(status)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_call_history_broadcast ON call_history(broadcast_id)")
+
+        cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        tables = {row[0] for row in cursor.fetchall()}
+
+        for table, column in LOCALTIME_DEFAULT_COLUMNS:
+            if table not in tables:
+                continue
+            cursor.execute(f'''
+                CREATE TRIGGER IF NOT EXISTS trg_localtime_{table}_{column}
+                AFTER INSERT ON {table}
+                WHEN NEW.{column} = datetime('now')
+                BEGIN
+                    UPDATE {table} SET {column} = datetime(NEW.{column}, 'localtime')
+                    WHERE rowid = NEW.rowid;
+                END
+            ''')
+
+        cursor.execute("SELECT value FROM settings WHERE key = 'timestamps_localtime'")
+        if cursor.fetchone() is None:
+            logger.info("Migrating database: converting stored UTC timestamps to local time")
+            for table, column in LEGACY_UTC_COLUMNS:
+                if table not in tables:
+                    continue
+                cursor.execute(f"PRAGMA table_info({table})")
+                if column not in {col[1] for col in cursor.fetchall()}:
+                    continue
+                cursor.execute(
+                    f"UPDATE {table} SET {column} = datetime({column}, 'localtime') "
+                    f"WHERE {column} IS NOT NULL AND datetime({column}) IS NOT NULL"
+                )
+            cursor.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('timestamps_localtime', '1')"
+            )
+        conn.commit()
+        logger.info("✓ Database migration v7 completed")
+    finally:
+        conn.close()
+
+
 async def run_scheduler():
-    """Background task to execute scheduled calls"""
-    import requests
+    """Background task to execute scheduled calls.
+
+    scheduled_time is a naive "YYYY-MM-DDTHH:MM" string in the add-on's
+    timezone (the `timezone` option, or Home Assistant's timezone when empty);
+    datetime.now() uses the same timezone, so the comparison lines up.
+    """
     import json as json_lib
 
     while True:
@@ -1160,86 +1516,51 @@ async def run_scheduler():
                  caller_id, scheduled_time, repeat_type, repeat_days, is_broadcast,
                  concurrent_calls, pre_message_delay, max_ring_time) = call
 
-                # Handle None values for broadcast settings
                 is_broadcast = is_broadcast or 0
-                concurrent_calls = concurrent_calls or 5
-                pre_message_delay = pre_message_delay or 1
-                max_ring_time = max_ring_time or 45
 
                 logger.info(f"⏰ Executing scheduled {'broadcast' if is_broadcast or group_name else 'call'}: {name}")
 
+                # Called in-process (not over HTTP) so scheduled calls also work
+                # when web_auth is enabled. Timing values stored with the
+                # schedule win; NULLs fall back to the call_timing options.
+                is_broadcast_call = is_broadcast or group_name
                 try:
-                    # Determine if this is a broadcast
-                    is_broadcast_call = is_broadcast or group_name
-
                     if is_broadcast_call:
-                        # It's a broadcast to a group or multiple numbers
-                        payload = {
-                            "name": f"Scheduled: {name}",
-                            "caller_id": caller_id,
-                            "concurrent_calls": concurrent_calls,
-                            "pre_message_delay": pre_message_delay,
-                            "max_ring_time": max_ring_time
-                        }
-
-                        if group_name:
-                            payload["group_name"] = group_name
-                        elif phone_number:
-                            # Parse phone numbers if it's a JSON array
+                        phones = None
+                        if not group_name and phone_number:
                             try:
-                                phones = json_lib.loads(phone_number)
-                                if isinstance(phones, list):
-                                    payload["phone_numbers"] = phones
-                                else:
-                                    payload["phone_numbers"] = [phone_number]
+                                parsed = json_lib.loads(phone_number)
+                                phones = parsed if isinstance(parsed, list) else [phone_number]
                             except (json_lib.JSONDecodeError, TypeError):
-                                payload["phone_numbers"] = [phone_number]
-
-                        if tts_text:
-                            payload["tts_text"] = tts_text
-                        elif recording_file:
-                            payload["recording_file"] = recording_file
-                        elif message:
-                            payload["message"] = message
-
-                        # Make internal API call for broadcast
-                        # Longer timeout to allow for TTS generation.
-                        # Run in a thread so the blocking request does not freeze
-                        # the event loop (and the CDR monitor) for up to 120s.
-                        response = await asyncio.to_thread(
-                            requests.post,
-                            "http://localhost:8088/api/broadcast",
-                            json=payload,
-                            timeout=120
-                        )
+                                phones = [phone_number]
+                        result = await start_broadcast(BroadcastRequest(
+                            name=f"Scheduled: {name}",
+                            phone_numbers=phones,
+                            group_name=group_name or None,
+                            tts_text=tts_text or None,
+                            recording_file=None if tts_text else (recording_file or message or None),
+                            caller_id=caller_id,
+                            concurrent_calls=concurrent_calls,
+                            pre_message_delay=pre_message_delay,
+                            max_ring_time=max_ring_time,
+                            tag=f"schedule:{call_id}",
+                        ))
                     else:
-                        # Single call
-                        payload = {
-                            "phone_number": phone_number,
-                            "caller_id": caller_id,
-                            "pre_message_delay": pre_message_delay,
-                            "max_ring_time": max_ring_time
-                        }
-                        if tts_text:
-                            payload["tts_text"] = tts_text
-                        elif recording_file:
-                            payload["recording_file"] = recording_file
-                        elif message:
-                            payload["message"] = message
-
-                        # Longer timeout to allow for TTS generation.
-                        # Run in a thread to avoid blocking the event loop.
-                        response = await asyncio.to_thread(
-                            requests.post,
-                            "http://localhost:8088/api/call",
-                            json=payload,
-                            timeout=120
+                        result = await start_call(
+                            phone_number=phone_number,
+                            tts_text=tts_text or None,
+                            recording_file=None if tts_text else recording_file,
+                            message=None if (tts_text or recording_file) else message,
+                            caller_id=caller_id,
+                            pre_message_delay=pre_message_delay,
+                            max_ring_time=max_ring_time,
+                            tag=f"schedule:{call_id}",
                         )
 
-                    if response.status_code == 200:
+                    if result.get("status") == "success":
                         logger.info(f"✅ Scheduled {'broadcast' if is_broadcast_call else 'call'} executed: {name}")
                     else:
-                        logger.error(f"❌ Scheduled {'broadcast' if is_broadcast_call else 'call'} failed: {name} - {response.status_code}")
+                        logger.error(f"❌ Scheduled {'broadcast' if is_broadcast_call else 'call'} failed: {name} - {result}")
 
                 except Exception as e:
                     logger.error(f"Error executing scheduled call {name}: {e}")
@@ -1303,26 +1624,41 @@ def calculate_next_run(current_time: str, repeat_type: str, repeat_days: str) ->
 # ============================================================================
 
 class CallRequest(BaseModel):
+    """Body of POST /api/call (also accepted as a plain JSON dict).
+
+    Timing fields left out (None) use the add-on's call_timing options; amd /
+    leave_voicemail left out use the dashboard Call Settings toggles.
+    """
     phone_number: str
     message: Optional[str] = None
     recording_file: Optional[str] = None
     tts_text: Optional[str] = None
     caller_id: Optional[str] = None
-    max_retries: int = 3
-    pre_message_delay: int = 1  # Default: 1 second
-    max_ring_time: int = 45  # Default: 45 seconds
+    max_retries: Optional[int] = None
+    retry_delay: Optional[int] = None
+    pre_message_delay: Optional[int] = None
+    max_ring_time: Optional[int] = None
+    amd: Optional[bool] = None
+    leave_voicemail: Optional[bool] = None
+    tag: Optional[str] = None
 
 class BroadcastRequest(BaseModel):
     name: str
     phone_numbers: Optional[List[str]] = None
     group_name: Optional[str] = None
-    message: Optional[str] = None
+    message: Optional[str] = None          # legacy: name of a recording
     recording_file: Optional[str] = None
     tts_text: Optional[str] = None
     caller_id: Optional[str] = None
-    concurrent_calls: int = 5
-    pre_message_delay: int = 1  # Default: 1 second
-    max_ring_time: int = 45  # Default: 45 seconds
+    # Max simultaneous calls for this broadcast (never above max_concurrent_calls)
+    concurrent_calls: Optional[int] = None
+    max_retries: Optional[int] = None
+    retry_delay: Optional[int] = None
+    pre_message_delay: Optional[int] = None
+    max_ring_time: Optional[int] = None
+    amd: Optional[bool] = None
+    leave_voicemail: Optional[bool] = None
+    tag: Optional[str] = None
 
 class ContactMember(BaseModel):
     name: str
@@ -1363,23 +1699,42 @@ def load_config():
         logger.error(f"Error loading config: {e}")
         return {}
 
-def fire_ha_event(event_type: str, event_data: dict):
-    """Fire event to Home Assistant"""
+def _post_ha_event(event_type: str, event_data: dict):
+    """Blocking POST of one event to the Home Assistant event bus."""
     try:
         import requests
         headers = {
             "Authorization": f"Bearer {HA_TOKEN}",
             "Content-Type": "application/json"
         }
-        requests.post(
+        response = requests.post(
             f"{HA_URL}/events/phone_system_{event_type}",
             headers=headers,
             json=event_data,
             timeout=5
         )
-        logger.info(f"Event fired: phone_system_{event_type}")
+        if response.status_code >= 400:
+            logger.warning(f"HA rejected event phone_system_{event_type}: HTTP {response.status_code}")
+        else:
+            logger.info(f"Event fired: phone_system_{event_type}")
     except Exception as e:
         logger.error(f"Error firing HA event: {e}")
+
+
+def fire_ha_event(event_type: str, event_data: dict):
+    """Fire `phone_system_<event_type>` on the Home Assistant event bus.
+
+    When called from async code the HTTP request runs in a worker thread so a
+    slow or unreachable Home Assistant never freezes the API's event loop.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None:
+        loop.run_in_executor(None, _post_ha_event, event_type, dict(event_data))
+    else:
+        _post_ha_event(event_type, event_data)
 
 def get_db():
     """Get database connection"""
@@ -1405,104 +1760,153 @@ def get_default_did() -> Optional[str]:
         logger.error(f"Error getting default DID: {e}")
         return None
 
+# ============================================================================
+# TEXT-TO-SPEECH
+# ============================================================================
+# Generated audio is cached in the recordings folder as tts_<hash>.wav so the
+# same message is only synthesised once. Files that have not been used for
+# `tts_cache_days` days are deleted by tts_cache_cleanup_loop().
+TTS_FILE_PREFIX = "tts_"
+
+
+def _tts_cache_name(text: str) -> str:
+    """Cache file name (without extension) for a message.
+
+    Google keeps the pre-1.2.0 naming (hash of the text only) so files already
+    in the cache keep being reused; other engines include the engine and voice
+    entity so switching engine never plays audio from the old one.
+    """
+    key = text if TTS_ENGINE == "google_translate" else f"{TTS_ENGINE}|{TTS_ENTITY}|{text}"
+    return f"{TTS_FILE_PREFIX}{hashlib.md5(key.encode()).hexdigest()}"
+
+
+def _convert_for_asterisk(source_path: str, output_path: str) -> bool:
+    """Convert any audio file to 8 kHz mono WAV (sox first, ffmpeg fallback)."""
+    commands = [
+        ['sox', source_path, '-r', '8000', '-c', '1', output_path],
+        ['ffmpeg', '-i', source_path, '-ar', '8000', '-ac', '1', '-y', output_path],
+    ]
+    for cmd in commands:
+        try:
+            result = subprocess.run(cmd, capture_output=True, check=False, timeout=30)
+            if result.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                logger.debug(f"✓ Converted with {cmd[0]}")
+                return True
+        except Exception as e:
+            logger.warning(f"{cmd[0]} conversion failed: {e}")
+    return False
+
+
+def _fetch_home_assistant_tts(text: str, work_path_base: str) -> Optional[str]:
+    """Synthesise `text` with a Home Assistant TTS entity (e.g. Piper).
+
+    Uses HA's tts_get_url API through the Supervisor proxy, then downloads the
+    generated file. Returns the local path of the downloaded audio.
+    """
+    import requests
+    if not HA_TOKEN:
+        raise RuntimeError("no Supervisor token - Home Assistant API not available")
+    headers = {"Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"}
+    response = requests.post(
+        f"{HA_URL}/tts_get_url",
+        headers=headers,
+        json={"engine_id": TTS_ENTITY, "message": text, "cache": True},
+        timeout=60,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"tts_get_url returned HTTP {response.status_code}: {response.text[:200]}")
+    info = response.json()
+    media_path = info.get("path") or ""
+    if not media_path and info.get("url"):
+        from urllib.parse import urlparse
+        media_path = urlparse(info["url"]).path
+    if not media_path.startswith("/"):
+        raise RuntimeError(f"unexpected tts_get_url response: {info}")
+
+    # HA_URL is ".../api"; the media path already starts with "/api/..."
+    base = HA_URL[:-len("/api")] if HA_URL.endswith("/api") else HA_URL
+    audio = requests.get(f"{base}{media_path}", headers=headers, timeout=60)
+    if audio.status_code != 200 or not audio.content:
+        raise RuntimeError(f"downloading TTS audio failed: HTTP {audio.status_code}")
+
+    ext = os.path.splitext(media_path)[1] or ".mp3"
+    local_path = f"{work_path_base}{ext}"
+    with open(local_path, "wb") as f:
+        f.write(audio.content)
+    return local_path
+
+
 def _generate_tts_sync(text: str) -> Optional[str]:
-    """Blocking TTS generation (network gTTS request + sox/ffmpeg conversion).
+    """Blocking TTS generation (network request + sox/ffmpeg conversion).
 
     Runs in a worker thread via generate_tts() so the network call and the
-    subprocesses never block the asyncio event loop (which would freeze every
-    other request and background task for the duration).
+    subprocesses never block the asyncio event loop. Returns the Asterisk
+    sound name (no extension), or "beep" if generation failed.
     """
+    source_path = None
     try:
-        import hashlib
-        from gtts import gTTS
-        
-        # ✅ FIX 1: Validate input text
         if not text or text.strip() == '':
             logger.warning("⚠️ Empty text provided, using default message")
             text = "This is a test message from your phone system"
-        
-        # Create hash of text for consistent filenames
-        text_hash = hashlib.md5(text.encode()).hexdigest()
-        filename = f"tts_{text_hash}.wav"
-        output_path = os.path.join(ASTERISK_SOUNDS, filename)
-        
-        # Check if file already exists
+
+        name = _tts_cache_name(text)
+        output_path = os.path.join(ASTERISK_SOUNDS, f"{name}.wav")
+
         if os.path.exists(output_path):
-            logger.info(f"TTS file already exists: {filename}")
-            return filename.replace('.wav', '')  # ✅ Return without extension
-        
-        logger.info(f"Generating TTS: {text[:50]}...")
-        
-        # ✅ FIX 2: Ensure ASTERISK_SOUNDS directory exists
+            # Touch the file so the cache cleanup counts "days since last used",
+            # not "days since first generated" - frequently used messages stay.
+            try:
+                os.utime(output_path, None)
+            except OSError:
+                pass
+            logger.info(f"TTS cache hit: {name}")
+            return name
+
         os.makedirs(ASTERISK_SOUNDS, exist_ok=True)
-        
-        # Generate TTS using Google
-        mp3_path = output_path.replace('.wav', '.mp3')
-        tts = gTTS(text=text, lang='en', slow=False)
-        tts.save(mp3_path)
-        
-        logger.info(f"✓ MP3 file created: {mp3_path}")
-        
-        # ✅ FIX 3: Try sox first, fallback to ffmpeg
-        convert_success = False
-        
-        # Try sox
+        work_base = os.path.join(ASTERISK_SOUNDS, f"{name}.src")
+        logger.info(f"Generating TTS ({TTS_ENGINE}): {text[:50]}...")
+
+        if TTS_ENGINE in ("piper", "home_assistant"):
+            if TTS_ENTITY:
+                try:
+                    source_path = _fetch_home_assistant_tts(text, work_base)
+                    logger.info(f"✓ TTS from Home Assistant entity {TTS_ENTITY}")
+                except Exception as e:
+                    logger.warning(
+                        f"Home Assistant TTS ({TTS_ENTITY}) failed, falling back to Google: {e}"
+                    )
+            else:
+                logger.warning("tts_engine is home_assistant but tts_entity is empty; using Google")
+
+        if source_path is None:
+            from gtts import gTTS
+            source_path = f"{work_base}.mp3"
+            gTTS(text=text, lang='en', slow=False).save(source_path)
+
+        if not _convert_for_asterisk(source_path, output_path):
+            logger.error("❌ Audio conversion failed")
+            return "beep"  # Asterisk ships a built-in beep sound
+
         try:
-            convert_result = subprocess.run(
-                ['sox', mp3_path, '-r', '8000', '-c', '1', output_path],
-                capture_output=True,
-                check=False,
-                timeout=10
-            )
-            
-            if convert_result.returncode == 0 and os.path.exists(output_path):
-                convert_success = True
-                logger.info(f"✓ Converted with sox")
-        except Exception as sox_error:
-            logger.warning(f"Sox conversion failed: {sox_error}")
-        
-        # Fallback to ffmpeg if sox failed
-        if not convert_success:
-            try:
-                convert_result = subprocess.run(
-                    ['ffmpeg', '-i', mp3_path, '-ar', '8000', '-ac', '1', '-y', output_path],
-                    capture_output=True,
-                    check=False,
-                    timeout=10
-                )
-                
-                if convert_result.returncode == 0 and os.path.exists(output_path):
-                    convert_success = True
-                    logger.info(f"✓ Converted with ffmpeg")
-            except Exception as ffmpeg_error:
-                logger.warning(f"Ffmpeg conversion failed: {ffmpeg_error}")
-        
-        # Clean up MP3
-        if os.path.exists(mp3_path):
-            os.remove(mp3_path)
-        
-        # ✅ FIX 4: Return result or fallback
-        if convert_success and os.path.exists(output_path):
-            # Set permissions
-            try:
-                subprocess.run(['chown', 'asterisk:asterisk', output_path], check=False)
-                subprocess.run(['chmod', '644', output_path], check=False)
-            except (OSError, subprocess.SubprocessError):
-                pass  # Permissions might fail in some environments
-            
-            logger.info(f"✓ TTS file created: {filename}")
-            return filename.replace('.wav', '')  # Return without extension
-        else:
-            logger.error(f"❌ Audio conversion failed")
-            # ✅ Return a fallback sound
-            return "beep"  # Asterisk has a built-in beep sound
-            
+            subprocess.run(['chown', 'asterisk:asterisk', output_path], check=False)
+            os.chmod(output_path, 0o644)
+        except (OSError, subprocess.SubprocessError):
+            pass  # Permissions might fail in some environments
+
+        logger.info(f"✓ TTS file created: {name}.wav")
+        return name
+
     except Exception as e:
         logger.error(f"❌ Error generating TTS: {e}")
         import traceback
         logger.error(traceback.format_exc())
-        # ✅ Return fallback instead of None
         return "beep"
+    finally:
+        if source_path and os.path.exists(source_path):
+            try:
+                os.remove(source_path)
+            except OSError:
+                pass
 
 
 async def generate_tts(text: str) -> Optional[str]:
@@ -1510,242 +1914,816 @@ async def generate_tts(text: str) -> Optional[str]:
     return await asyncio.to_thread(_generate_tts_sync, text)
 
 
-def create_call_file(phone_number: str, audio_file: str, caller_id: str = None,
-                    call_id: str = None, max_retries: int = 3, 
-                    pre_message_delay: int = 1, max_ring_time: int = 45):
-    """Create Asterisk call file"""
-    if not call_id:
-        call_id = uuid.uuid4().hex
-    
-    config = load_config()
-    
-    # Use provided caller_id (if not empty), fallback to config, then "Home Assistant"
-    if not caller_id or caller_id.strip() == "":
-        caller_id = config.get('sip_trunk', {}).get('caller_number') or 'Home Assistant'
-    
-    # Add logging to debug
-    logger.info(f"Caller ID being used: {caller_id}")
-    logger.info(f"Config caller_number: {config.get('sip_trunk', {}).get('caller_number')}")
-    
-    # Check if AMD is enabled
-    amd_enabled = is_amd_enabled()
+def _sound_name(value: Optional[str]) -> str:
+    """'/var/lib/.../custom/tts_ab.wav' or 'tts_ab' -> 'tts_ab'."""
+    if not value:
+        return ""
+    return os.path.splitext(os.path.basename(str(value)))[0]
 
-    # Sanitize every user-influenced value that goes into the spool file so a
-    # CR/LF cannot inject additional call-file directives (command execution).
-    phone_number = sanitize_call_file_value(phone_number)
-    caller_id = sanitize_call_file_value(caller_id)
-    audio_file = sanitize_call_file_value(audio_file)
-    call_id = sanitize_call_file_value(call_id)
 
-    # Build call file content with caller ID in the channel
-    call_file_content = f"""Channel: SIP/trunk_main/{phone_number}
-CallerID: {caller_id}
-MaxRetries: {max_retries}
-RetryTime: 300
-WaitTime: {max_ring_time}
-Context: outbound-playback
-Extension: s
-Priority: 1
-Setvar: AUDIO_FILE={audio_file}
-Setvar: CALL_ID={call_id}
-Setvar: PHONE_NUMBER={phone_number}
-Setvar: PRE_MESSAGE_DELAY={pre_message_delay}
-Setvar: CUSTOM_CALLERID={caller_id}
-Setvar: AMD_ENABLED={1 if amd_enabled else 0}
-Setvar: VOICEMAIL_LEAVE_MESSAGE={1 if is_voicemail_message_enabled() else 0}
-"""
-    
-    # Log the actual call file content
-    logger.info(f"Call file content:\n{call_file_content}")
-    
-    # Write to temp file first
-    temp_file = f"/tmp/call_{call_id}.call"
-    with open(temp_file, 'w') as f:
-        f.write(call_file_content)
-    
-    # Move to spool (atomic operation triggers Asterisk)
-    spool_file = os.path.join(ASTERISK_SPOOL, f"call_{call_id}.call")
-    os.rename(temp_file, spool_file)
-    
-    logger.info(f"Call file created: {call_id} -> {phone_number}")
-    return call_id
-def save_call_to_db(call_id: str, phone_number: str, audio_file: str, 
-                   caller_id: str = None, group_name: str = None, 
-                   broadcast_id: str = None):
-    """Save call to database"""
+def cleanup_tts_cache() -> int:
+    """Delete cached TTS audio unused for more than tts_cache_days days.
+
+    Files still needed are always kept: audio for calls that are queued,
+    ringing or waiting to retry, and audio behind a broadcast callback that has
+    not expired yet (people can call back and hear the message for 7 days).
+    Returns the number of files deleted.
+    """
+    if TTS_CACHE_DAYS <= 0 or not os.path.isdir(ASTERISK_SOUNDS):
+        return 0
+
+    in_use = set()
     try:
-        logger.info(f"💾 Saving call to DB: {call_id} → {phone_number} (Caller: {caller_id})")  # ✅ ADD THIS
-        conn = get_db()
+        conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO call_history 
-            (call_id, phone_number, direction, status, audio_file, caller_id, group_name, broadcast_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (call_id, phone_number, 'outbound', 'initiated', audio_file, caller_id, group_name, broadcast_id))
-        conn.commit()
+        placeholders = ",".join("?" * len(PENDING_CALL_STATUSES))
+        cursor.execute(
+            f"SELECT audio_file FROM call_history WHERE status IN ({placeholders})",
+            PENDING_CALL_STATUSES,
+        )
+        in_use.update(_sound_name(row[0]) for row in cursor.fetchall())
+        cursor.execute(
+            "SELECT audio_file FROM broadcast_callbacks "
+            "WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?)",
+            (datetime.now().isoformat(),),
+        )
+        in_use.update(_sound_name(row[0]) for row in cursor.fetchall())
         conn.close()
-        logger.info(f"✅ Call saved to database")  # ✅ ADD THIS
     except Exception as e:
-        logger.error(f"Error saving call to DB: {e}")
+        # If we cannot tell what is in use, delete nothing.
+        logger.error(f"TTS cleanup skipped - could not read in-use audio: {e}")
+        return 0
+
+    cutoff = datetime.now().timestamp() - TTS_CACHE_DAYS * 86400
+    removed = 0
+    for filename in os.listdir(ASTERISK_SOUNDS):
+        if not filename.startswith(TTS_FILE_PREFIX):
+            continue
+        path = os.path.join(ASTERISK_SOUNDS, filename)
+        base = filename.split(".", 1)[0]
+        try:
+            if not os.path.isfile(path) or base in in_use:
+                continue
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError as e:
+            logger.warning(f"Could not remove old TTS file {filename}: {e}")
+    if removed:
+        logger.info(f"🧹 TTS cache cleanup: removed {removed} file(s) unused for {TTS_CACHE_DAYS}+ days")
+    return removed
+
+
+async def tts_cache_cleanup_loop():
+    """Run the TTS cache cleanup shortly after startup and then every 6 hours."""
+    if TTS_CACHE_DAYS <= 0:
+        logger.info("TTS cache cleanup disabled (tts_cache_days = 0)")
+        return
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await asyncio.to_thread(cleanup_tts_cache)
+        except Exception as e:
+            logger.error(f"TTS cache cleanup error: {e}")
+        await asyncio.sleep(6 * 60 * 60)
+
+
+# ============================================================================
+# CALL ENGINE
+# ============================================================================
+# Every outbound call - dashboard, REST API, Home Assistant services,
+# broadcasts and scheduled calls - goes through start_call()/process_broadcast()
+# and the helpers below, so timing defaults, the concurrency limit, per-call
+# AMD settings and Home Assistant events behave the same everywhere.
+#
+# call_history.status lifecycle:
+#   queued -> initiated -> (retrying -> ...) -> completed | voicemail |
+#                                               no_answer | busy | failed | hangup
+# The call_id is written into the call file as the CDR "Account" code, so the
+# CDR record Asterisk writes for each attempt is matched to the exact call.
+
+ACTIVE_CALL_STATUSES = ("initiated", "ringing", "answered", "retrying")
+PENDING_CALL_STATUSES = ("queued",) + ACTIVE_CALL_STATUSES
+RESULT_TO_STATUS = {
+    "answered": "completed",
+    "voicemail": "voicemail",
+    "no_answer": "no_answer",
+    "busy": "busy",
+    "failed": "failed",
+    "cancelled": "hangup",
+}
+DISPOSITION_TO_RESULT = {
+    "NO ANSWER": "no_answer",
+    "BUSY": "busy",
+    "FAILED": "failed",
+    "CONGESTION": "failed",
+}
+
+# Keep references to fire-and-forget tasks so they are not garbage collected.
+_background_tasks = set()
+
+
+def _spawn(coro):
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+def local_now_str() -> str:
+    """Current time in the add-on's timezone, in SQLite's datetime format."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_db_time(value) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", ""))
+    except ValueError:
+        try:
+            return datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+
+
+def parse_bool(value) -> Optional[bool]:
+    """Lenient bool parsing for API/JSON input; None means 'not specified'."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def resolve_timing(max_ring_time=None, max_retries=None, retry_delay=None,
+                   pre_message_delay=None) -> dict:
+    """Per-call timing: request values win, otherwise the call_timing option."""
+    return {
+        "max_ring_time": _int_option(max_ring_time, CALL_TIMING["max_ring_time"], 10, 120),
+        "max_retries": _int_option(max_retries, CALL_TIMING["max_retries"], 0, 10),
+        "retry_delay": _int_option(retry_delay, CALL_TIMING["retry_delay"], 10, 3600),
+        "pre_message_delay": _int_option(pre_message_delay, CALL_TIMING["pre_message_delay"], 0, 10),
+    }
+
+
+def call_time_budget(max_ring_time: int, max_retries: int, retry_delay: int) -> int:
+    """Longest a call can legitimately stay unanswered: every attempt rings for
+    max_ring_time and waits retry_delay before the next one."""
+    return (max_ring_time + retry_delay) * (max_retries + 1)
+
+
+def resolve_caller_id(custom: Optional[str]) -> str:
+    """Caller ID priority: explicit value > default DID > sip_trunk.caller_number."""
+    if custom and str(custom).strip():
+        caller_id = str(custom).strip()
+    else:
+        caller_id = (
+            get_default_did()
+            or os.getenv('CALLER_NUMBER', '')
+            or (OPTIONS.get('sip_trunk') or {}).get('caller_number')
+            or ''
+        )
+    caller_id = sanitize_call_file_value(caller_id).strip()
+    # Bare digits are a number - send it in E.164. Names are left alone.
+    if caller_id.isdigit():
+        caller_id = f'+{caller_id}'
+    return caller_id
+
+
+@dataclass
+class CallSpec:
+    """Everything needed to place (and later report on) one outbound call."""
+    call_id: str
+    phone_number: str           # E.164 number or internal extension
+    direction: str              # "outbound" or "internal"
+    audio_file: str             # Asterisk sound name, no extension
+    caller_id: str
+    max_ring_time: int
+    max_retries: int
+    retry_delay: int
+    pre_message_delay: int
+    amd: bool
+    leave_voicemail: bool
+    broadcast_id: Optional[str] = None
+    group_name: Optional[str] = None
+    tag: Optional[str] = None
+
+
+def build_call_spec(phone_number: str, audio_file: str, caller_id: Optional[str] = None,
+                    timing: Optional[dict] = None, amd=None, leave_voicemail=None,
+                    broadcast_id: Optional[str] = None, group_name: Optional[str] = None,
+                    tag: Optional[str] = None, call_id: Optional[str] = None) -> CallSpec:
+    """Validate the number and resolve every default. Raises ValueError for a bad number."""
+    direction, formatted = detect_call_type(phone_number)
+    timing = timing or resolve_timing()
+    amd_flag = parse_bool(amd)
+    leave_flag = parse_bool(leave_voicemail)
+    return CallSpec(
+        call_id=call_id or uuid.uuid4().hex,
+        phone_number=formatted,
+        direction=direction.value,
+        audio_file=audio_file or "beep",
+        caller_id=resolve_caller_id(caller_id),
+        max_ring_time=timing["max_ring_time"],
+        max_retries=timing["max_retries"],
+        retry_delay=timing["retry_delay"],
+        pre_message_delay=timing["pre_message_delay"],
+        # Per-call override, else the dashboard Call Settings toggles.
+        amd=is_amd_enabled() if amd_flag is None else amd_flag,
+        leave_voicemail=is_voicemail_message_enabled() if leave_flag is None else leave_flag,
+        broadcast_id=broadcast_id,
+        group_name=group_name,
+        tag=(str(tag)[:200] if tag else None),
+    )
+
+
+def build_call_file(spec: CallSpec) -> str:
+    """Render the Asterisk spool call file for a call.
+
+    Every value is passed through sanitize_call_file_value() so a CR/LF in
+    user input can never inject extra call-file directives.
+    """
+    clean = sanitize_call_file_value
+    channel = get_channel_string(CallDirection(spec.direction), clean(spec.phone_number))
+    if spec.direction == CallDirection.INTERNAL.value:
+        callerid_line = 'CallerID: "Internal" <100>'
+    elif spec.caller_id:
+        callerid_line = f'CallerID: {clean(spec.caller_id)}'
+    else:
+        logger.warning("⚠️ No caller ID configured! Calls may fail or show unknown caller.")
+        callerid_line = 'CallerID: "Phone System" <0000000000>'
+
+    return (
+        f"Channel: {channel}\n"
+        f"{callerid_line}\n"
+        f"MaxRetries: {int(spec.max_retries)}\n"
+        f"RetryTime: {int(spec.retry_delay)}\n"
+        f"WaitTime: {int(spec.max_ring_time)}\n"
+        # CDR accountcode = our call_id, so each CDR row maps to this exact call
+        f"Account: {clean(spec.call_id)}\n"
+        f"Context: outbound-playback\n"
+        f"Extension: s\n"
+        f"Priority: 1\n"
+        f"Setvar: AUDIO_FILE={clean(spec.audio_file)}\n"
+        f"Setvar: CALL_ID={clean(spec.call_id)}\n"
+        f"Setvar: PHONE_NUMBER={clean(spec.phone_number)}\n"
+        f"Setvar: CALL_DIRECTION={clean(spec.direction)}\n"
+        f"Setvar: PRE_MESSAGE_DELAY={int(spec.pre_message_delay)}\n"
+        f"Setvar: CUSTOM_CALLERID={clean(spec.caller_id)}\n"
+        f"Setvar: AMD_ENABLED={1 if spec.amd else 0}\n"
+        f"Setvar: VOICEMAIL_LEAVE_MESSAGE={1 if spec.leave_voicemail else 0}\n"
+    )
+
+
+def spool_file_path(call_id: str) -> str:
+    return os.path.join(ASTERISK_SPOOL, f"call_{call_id}.call")
+
+
+def call_file_pending(call_id: str) -> bool:
+    """True while Asterisk still owns the call file (dialing or waiting to retry)."""
+    try:
+        return any(call_id in name for name in os.listdir(ASTERISK_SPOOL))
+    except OSError:
+        return False
+
+
+def register_call(spec: CallSpec, status: str = "queued", error: Optional[str] = None):
+    """Insert the call_history row for a call (before it is dialled)."""
+    conn = get_db_connection()
+    try:
+        conn.execute('''
+            INSERT INTO call_history
+            (call_id, phone_number, direction, status, audio_file, caller_id, group_name,
+             broadcast_id, started_at, attempts, max_retries, max_ring_time, retry_delay,
+             pre_message_delay, amd_enabled, leave_voicemail, tag, error)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (spec.call_id, spec.phone_number, spec.direction, status, spec.audio_file,
+              spec.caller_id, spec.group_name, spec.broadcast_id, local_now_str(),
+              spec.max_retries, spec.max_ring_time, spec.retry_delay, spec.pre_message_delay,
+              1 if spec.amd else 0, 1 if spec.leave_voicemail else 0, spec.tag, error))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def count_active_calls(broadcast_id: Optional[str] = None) -> int:
+    placeholders = ",".join("?" * len(ACTIVE_CALL_STATUSES))
+    sql = f"SELECT COUNT(*) FROM call_history WHERE status IN ({placeholders})"
+    params = list(ACTIVE_CALL_STATUSES)
+    if broadcast_id:
+        sql += " AND broadcast_id = ?"
+        params.append(broadcast_id)
+    conn = get_db_connection()
+    try:
+        return conn.execute(sql, params).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def count_queued_calls() -> int:
+    conn = get_db_connection()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM call_history WHERE status = 'queued'").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def has_call_capacity(broadcast_id: Optional[str] = None, broadcast_limit: Optional[int] = None) -> bool:
+    if count_active_calls() >= MAX_CONCURRENT_CALLS:
+        return False
+    if broadcast_id and broadcast_limit and count_active_calls(broadcast_id) >= broadcast_limit:
+        return False
+    return True
+
+
+def get_call_row(call_id: str) -> Optional[sqlite3.Row]:
+    if not call_id:
+        return None
+    conn = get_db()
+    try:
+        return conn.execute("SELECT * FROM call_history WHERE call_id = ?", (call_id,)).fetchone()
+    finally:
+        conn.close()
+
+
+def call_event_payload(row, **extra) -> dict:
+    """Event data for phone_system_call_* events built from a call_history row."""
+    keys = row.keys()
+
+    def col(name):
+        return row[name] if name in keys else None
+
+    payload = {
+        "call_id": col("call_id"),
+        "tag": col("tag"),
+        "phone_number": col("phone_number"),
+        "direction": col("direction"),
+        "caller_id": col("caller_id"),
+        "status": col("status"),
+        "result": col("result"),
+        "amd_status": col("amd_status"),
+        "attempts": col("attempts") or 0,
+        "max_retries": col("max_retries"),
+        "duration": col("duration"),
+        "broadcast_id": col("broadcast_id"),
+        "group_name": col("group_name"),
+        "started_at": col("started_at"),
+        "ended_at": col("ended_at"),
+    }
+    payload.update(extra)
+    return payload
+
+
+def spool_call(spec: CallSpec):
+    """Hand the call to Asterisk and mark it initiated.
+
+    The call file is written to a staging dir and renamed into the spool so
+    Asterisk never reads a partially written file.
+    """
+    os.makedirs(ASTERISK_SPOOL_TMP, exist_ok=True)
+    temp_file = os.path.join(ASTERISK_SPOOL_TMP, f"call_{spec.call_id}.call")
+    with open(temp_file, 'w') as f:
+        f.write(build_call_file(spec))
+    os.chmod(temp_file, 0o644)
+    os.rename(temp_file, spool_file_path(spec.call_id))
+
+    conn = get_db_connection()
+    try:
+        conn.execute(
+            "UPDATE call_history SET status = 'initiated', started_at = ? WHERE call_id = ?",
+            (local_now_str(), spec.call_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    logger.info(
+        f"📞 Call {spec.call_id} -> {spec.phone_number} spooled "
+        f"(ring {spec.max_ring_time}s, retries {spec.max_retries} every {spec.retry_delay}s, "
+        f"AMD {'on' if spec.amd else 'off'})"
+    )
+    row = get_call_row(spec.call_id)
+    if row is not None:
+        fire_ha_event("call_started", call_event_payload(row))
+
+
+async def dispatch_call(spec: CallSpec, broadcast_limit: Optional[int] = None) -> bool:
+    """Wait for a free call slot, then spool the call.
+
+    Capacity check and spooling run without an await in between, and the API
+    runs on a single event loop, so two waiting calls can never both grab the
+    last slot. Returns False if the call was cancelled while queued.
+    """
+    announced = False
+    while True:
+        row = get_call_row(spec.call_id)
+        if row is None or row["status"] != "queued":
+            logger.info(f"Queued call {spec.call_id} no longer queued ({row['status'] if row else 'missing'}) - not dialling")
+            return False
+        if has_call_capacity(spec.broadcast_id, broadcast_limit):
+            try:
+                spool_call(spec)
+                return True
+            except Exception as e:
+                logger.error(f"Could not spool call {spec.call_id}: {e}")
+                finalize_call(spec.call_id, "failed", error=str(e))
+                return False
+        if not announced:
+            logger.info(f"⏳ Call {spec.call_id} queued - {MAX_CONCURRENT_CALLS} call(s) already in progress")
+            announced = True
+        await asyncio.sleep(2)
+
+
+def finalize_call(call_id: str, result: str, *, duration: Optional[int] = None,
+                  talk_time: Optional[int] = None, amd_status: Optional[str] = None,
+                  disposition: Optional[str] = None, error: Optional[str] = None,
+                  attempts: Optional[int] = None) -> bool:
+    """Record the final outcome of a call and fire phone_system_call_ended.
+
+    Idempotent: a call that already has a final status is left alone (so a CDR
+    replayed at startup, or a CDR arriving after a manual hangup, is ignored).
+    """
+    status = RESULT_TO_STATUS.get(result, "failed")
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM call_history WHERE call_id = ?", (call_id,)).fetchone()
+        if row is None or row["status"] not in PENDING_CALL_STATUSES:
+            return False
+        is_voicemail = 1 if result == "voicemail" else (0 if result == "answered" else None)
+        conn.execute('''
+            UPDATE call_history
+            SET status = ?, result = ?, is_voicemail = ?,
+                duration = COALESCE(?, duration),
+                amd_status = COALESCE(?, amd_status),
+                attempts = COALESCE(?, attempts),
+                error = COALESCE(?, error),
+                ended_at = ?
+            WHERE call_id = ?
+        ''', (status, result, is_voicemail, duration, amd_status or None, attempts,
+              error, local_now_str(), call_id))
+        conn.commit()
+        row = conn.execute("SELECT * FROM call_history WHERE call_id = ?", (call_id,)).fetchone()
+    finally:
+        conn.close()
+
+    message_left = None
+    if result == "voicemail":
+        message_left = bool(row["leave_voicemail"]) if row["leave_voicemail"] is not None else True
+    logger.info(f"🏁 Call {call_id} -> {row['phone_number']} ended: {result}"
+                + (f" (AMD {row['amd_status']})" if row["amd_status"] else ""))
+    fire_ha_event("call_ended", call_event_payload(
+        row, disposition=disposition, talk_time=talk_time,
+        message_left=message_left, error=row["error"],
+    ))
+
+    if row["broadcast_id"]:
+        refresh_broadcast(row["broadcast_id"])
+    return True
+
+
+def mark_call_retrying(call_id: str, result: str, attempts: int, disposition: Optional[str]):
+    conn = get_db()
+    try:
+        conn.execute(
+            "UPDATE call_history SET status = 'retrying', attempts = ? "
+            "WHERE call_id = ? AND status IN ('initiated', 'ringing', 'retrying')",
+            (attempts, call_id),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM call_history WHERE call_id = ?", (call_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None or row["status"] != "retrying":
+        return
+    logger.info(f"🔁 Call {call_id} attempt {attempts} ended {result}; Asterisk will retry "
+                f"in {row['retry_delay']}s")
+    fire_ha_event("call_retrying", call_event_payload(
+        row, last_result=result, disposition=disposition,
+        next_attempt_in=row["retry_delay"],
+    ))
+
+
+async def handle_call_attempt(call_id: str, disposition: str, duration: int,
+                              talk_time: int, amd_status: Optional[str]):
+    """Process the CDR of one dial attempt of a call we placed."""
+    row = get_call_row(call_id)
+    if row is None or row["status"] not in PENDING_CALL_STATUSES:
+        return
+    attempts = (row["attempts"] or 0) + 1
+    disposition = (disposition or "").upper()
+
+    if disposition == "ANSWERED":
+        result = "voicemail" if (amd_status or "").upper() == "MACHINE" else "answered"
+        finalize_call(call_id, result, duration=duration, talk_time=talk_time,
+                      amd_status=amd_status, disposition=disposition, attempts=attempts)
+        return
+
+    result = DISPOSITION_TO_RESULT.get(disposition, "failed")
+    max_retries = row["max_retries"] if row["max_retries"] is not None else CALL_TIMING["max_retries"]
+    if attempts > max_retries:
+        finalize_call(call_id, result, duration=duration, talk_time=talk_time,
+                      disposition=disposition, attempts=attempts)
+        return
+
+    # Asterisk keeps the call file while a retry is pending and deletes it when
+    # it gives up. Give it a moment to update the spool, then decide.
+    await asyncio.sleep(3)
+    if call_file_pending(call_id):
+        mark_call_retrying(call_id, result, attempts, disposition)
+    else:
+        finalize_call(call_id, result, duration=duration, talk_time=talk_time,
+                      disposition=disposition, attempts=attempts)
+
+
+def refresh_broadcast(broadcast_id: str):
+    """Recompute a broadcast's counters from its calls; complete it when all are done."""
+    conn = get_db()
+    try:
+        counts = {row[0]: row[1] for row in conn.execute(
+            "SELECT status, COUNT(*) FROM call_history WHERE broadcast_id = ? GROUP BY status",
+            (broadcast_id,),
+        ).fetchall()}
+        pending = sum(counts.get(s, 0) for s in PENDING_CALL_STATUSES)
+        active = sum(counts.get(s, 0) for s in ACTIVE_CALL_STATUSES)
+        answered = counts.get("completed", 0)
+        voicemail = counts.get("voicemail", 0)
+        failed = sum(counts.get(s, 0) for s in ("no_answer", "busy", "failed", "hangup"))
+        conn.execute(
+            "UPDATE broadcasts SET completed = ?, failed = ?, in_progress = ? WHERE broadcast_id = ?",
+            (answered + voicemail, failed, active, broadcast_id),
+        )
+        broadcast = conn.execute(
+            "SELECT name, status FROM broadcasts WHERE broadcast_id = ?", (broadcast_id,)
+        ).fetchone()
+        # Only a broadcast that has registered all its recipients ("processing")
+        # can complete - otherwise an early failure could end it prematurely.
+        finished = (
+            broadcast is not None and pending == 0 and sum(counts.values()) > 0
+            and broadcast["status"] == "processing"
+        )
+        if finished:
+            conn.execute(
+                "UPDATE broadcasts SET status = 'completed', completed_at = ? WHERE broadcast_id = ?",
+                (local_now_str(), broadcast_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    if finished:
+        logger.info(f"📣 Broadcast {broadcast_id} finished: {answered} answered, "
+                    f"{voicemail} voicemail, {failed} not reached")
+        fire_ha_event("broadcast_completed", {
+            "broadcast_id": broadcast_id,
+            "name": broadcast["name"],
+            "total": sum(counts.values()),
+            "answered": answered,
+            "voicemail": voicemail,
+            "no_answer": counts.get("no_answer", 0),
+            "busy": counts.get("busy", 0),
+            "failed": counts.get("failed", 0),
+            "cancelled": counts.get("hangup", 0),
+        })
+
+
+def create_callback_entry(phone_number: str, audio_file: str, source_id: str, label: str):
+    """Let the recipient call back within 7 days and hear the message again."""
+    normalized = ''.join(c for c in phone_number if c.isdigit())
+    if len(normalized) > 10:
+        normalized = normalized[-10:]
+    full_audio_path = audio_file if audio_file.startswith('/') else f"{ASTERISK_SOUNDS}/{audio_file}.wav"
+    expires_at = (datetime.now() + timedelta(days=7)).isoformat()
+    conn = get_db_connection()
+    try:
+        conn.execute('''
+            INSERT INTO broadcast_callbacks
+            (caller_id, audio_file, broadcast_id, broadcast_name, created_at, expires_at, enabled)
+            VALUES (?, ?, ?, ?, ?, ?, 1)
+        ''', (normalized, full_audio_path, source_id, label, local_now_str(), expires_at))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def prepare_audio(message: Optional[str] = None, tts_text: Optional[str] = None,
+                        recording_file: Optional[str] = None) -> str:
+    """Return the Asterisk sound name for a call: a recording, or TTS of the text."""
+    if recording_file:
+        # "/var/lib/asterisk/sounds/custom/outbound-123.wav" or "outbound-123.wav" -> "outbound-123"
+        audio_file = _sound_name(recording_file)
+        logger.info(f"🎙️ Using recording file: {recording_file} -> {audio_file}")
+        return sanitize_call_file_value(audio_file) or "beep"
+    text = tts_text or message
+    if not text or not str(text).strip():
+        text = "This is a test call from your phone system"
+        logger.warning("⚠️ No message provided, using default")
+    logger.info(f"📝 Message: {str(text)[:100]}")
+    return await generate_tts(str(text)) or "beep"
+
+
+async def start_call(phone_number: str, message: Optional[str] = None,
+                     tts_text: Optional[str] = None, recording_file: Optional[str] = None,
+                     caller_id: Optional[str] = None, max_ring_time=None, max_retries=None,
+                     retry_delay=None, pre_message_delay=None, amd=None,
+                     leave_voicemail=None, tag: Optional[str] = None) -> dict:
+    """Place one call. Dials right away if a slot is free, otherwise queues it.
+
+    Raises ValueError for an invalid phone number.
+    """
+    logger.info(f"📞 Call request: {phone_number}")
+    detect_call_type(phone_number)  # validate before spending time on TTS
+    audio_file = await prepare_audio(message, tts_text, recording_file)
+    spec = build_call_spec(
+        phone_number, audio_file, caller_id,
+        timing=resolve_timing(max_ring_time, max_retries, retry_delay, pre_message_delay),
+        amd=amd, leave_voicemail=leave_voicemail, tag=tag,
+    )
+    register_call(spec)
+
+    queued = False
+    if has_call_capacity():
+        spool_call(spec)
+    else:
+        queued = True
+        _spawn(dispatch_call(spec))
+
+    if spec.direction == CallDirection.INTERNAL.value:
+        logger.info(f"📞 Internal call to extension {spec.phone_number} - skipping callback creation")
+    else:
+        try:
+            create_callback_entry(spec.phone_number, spec.audio_file, spec.call_id,
+                                  f"Call to {spec.phone_number}")
+        except Exception as cb_err:
+            logger.warning(f"Could not create callback: {cb_err}")
+
+    return {
+        "status": "success",
+        "call_id": spec.call_id,
+        "queued": queued,
+        "direction": spec.direction,
+        "phone_number": spec.phone_number,
+        "caller_id": spec.caller_id,
+        "tag": spec.tag,
+        "max_ring_time": spec.max_ring_time,
+        "max_retries": spec.max_retries,
+        "retry_delay": spec.retry_delay,
+        "amd": spec.amd,
+        "leave_voicemail": spec.leave_voicemail,
+    }
+
 
 async def process_broadcast(broadcast_id: str, request: BroadcastRequest):
-    """Process broadcast calls"""
+    """Resolve recipients and audio, then dial everyone within the call limits."""
     logger.info(f"Processing broadcast: {broadcast_id}")
-    
+
+    def set_broadcast_status(status: str):
+        c = get_db_connection()
+        try:
+            c.execute('UPDATE broadcasts SET status = ? WHERE broadcast_id = ?', (status, broadcast_id))
+            c.commit()
+        finally:
+            c.close()
+
     conn = get_db()
     cursor = conn.cursor()
-    
-    # Get phone numbers and group's caller ID if applicable
-    phone_numbers = request.phone_numbers or []
+    phone_numbers = list(request.phone_numbers or [])
     group_caller_id = None
-
     if request.group_name:
-        # Load group's caller_id first
-        cursor.execute('''
-            SELECT caller_id FROM contact_groups WHERE name = ?
-        ''', (request.group_name,))
+        cursor.execute('SELECT caller_id FROM contact_groups WHERE name = ?', (request.group_name,))
         group_row = cursor.fetchone()
         if group_row and group_row[0]:
             group_caller_id = group_row[0]
             logger.info(f"📞 Using group '{request.group_name}' caller ID: {group_caller_id}")
-
-        # Load phone numbers from group
         cursor.execute('''
             SELECT gm.phone_number
             FROM group_members gm
             JOIN contact_groups cg ON gm.group_id = cg.id
             WHERE cg.name = ?
         ''', (request.group_name,))
-        phone_numbers.extend([row[0] for row in cursor.fetchall()])
-    
+        phone_numbers.extend(row[0] for row in cursor.fetchall())
+    conn.close()
+
+    # Drop exact duplicates so nobody is called twice by the same broadcast.
+    phone_numbers = list(dict.fromkeys(n for n in phone_numbers if n and str(n).strip()))
     if not phone_numbers:
         logger.error(f"No phone numbers for broadcast {broadcast_id}")
-        cursor.execute('UPDATE broadcasts SET status = ? WHERE broadcast_id = ?',
-                      ('failed', broadcast_id))
-        conn.commit()
-        conn.close()
+        set_broadcast_status('failed')
         return
-    
-    # Prepare audio
+
+    # Audio: tts_text -> TTS; recording_file -> recording; legacy `message` is
+    # treated as a recording name for broadcasts (unchanged from 1.1.x).
     if request.tts_text:
         audio_file = await generate_tts(request.tts_text)
-    elif request.recording_file:
-        audio_file = request.recording_file
+    elif request.recording_file or request.message:
+        audio_file = _sound_name(request.recording_file or request.message)
     else:
-        audio_file = request.message
-    
+        audio_file = None
     if not audio_file:
         logger.error(f"No audio file for broadcast {broadcast_id}")
-        cursor.execute('UPDATE broadcasts SET status = ? WHERE broadcast_id = ?',
-                      ('failed', broadcast_id))
-        conn.commit()
-        conn.close()
+        set_broadcast_status('failed')
         return
+    audio_file = sanitize_call_file_value(audio_file)
 
-    # Determine effective caller ID with priority:
-    # 1. Group's caller_id (if group specified and has one)
-    # 2. Request's caller_id
-    # 3. Default DID from settings
-    effective_caller_id = group_caller_id or request.caller_id or get_default_did()
-    if effective_caller_id:
-        logger.info(f"📞 Effective caller ID for broadcast: {effective_caller_id}")
+    # Caller ID priority: group > request > default DID > trunk caller_number
+    effective_caller_id = group_caller_id or request.caller_id
+    timing = resolve_timing(request.max_ring_time, request.max_retries,
+                            request.retry_delay, request.pre_message_delay)
+    broadcast_limit = _int_option(request.concurrent_calls, MAX_CONCURRENT_CALLS, 1, MAX_CONCURRENT_CALLS)
 
-    # Update status and store caller_id/audio_file for callback feature
-    cursor.execute('''
-        UPDATE broadcasts
-        SET status = ?, caller_id = ?, audio_file = ?
-        WHERE broadcast_id = ?
-    ''', ('processing', effective_caller_id, audio_file, broadcast_id))
-    conn.commit()
-
-    # Create callback entries for each recipient (for call-back playback feature)
-    # Each recipient who receives the broadcast can call back and hear the message
-    # Set expiration to 7 days from now
-    expires_at = (datetime.now() + timedelta(days=7)).isoformat()
-    for recipient_number in phone_numbers:
-        # Normalize recipient number - store last 10 digits for matching
-        normalized_recipient = ''.join(c for c in recipient_number if c.isdigit())
-        if len(normalized_recipient) > 10:
-            normalized_recipient = normalized_recipient[-10:]
-
-        cursor.execute('''
-            INSERT INTO broadcast_callbacks
-            (caller_id, audio_file, broadcast_id, broadcast_name, expires_at, enabled)
-            VALUES (?, ?, ?, ?, ?, 1)
-        ''', (normalized_recipient, audio_file, broadcast_id, request.name, expires_at))
-    conn.commit()
-    logger.info(f"📞 Callbacks created for {len(phone_numbers)} recipients -> {audio_file}")
-    
-    # Process calls with concurrency control
-    semaphore = asyncio.Semaphore(request.concurrent_calls)
-    
-    def _bump_broadcast_counter(column: str):
-        """Increment a broadcasts counter using a dedicated connection.
-
-        Each make_call coroutine runs concurrently via asyncio.gather; sharing
-        the outer cursor/connection across their await points corrupts state
-        ("recursive use of cursor") and loses counter updates. Use a short-lived
-        connection per update instead.
-        """
-        c = get_db_connection()
+    # Register every recipient up front ("queued") so counters and completion
+    # detection always see the whole broadcast.
+    specs = []
+    for number in phone_numbers:
         try:
-            c.execute(
-                f'UPDATE broadcasts SET {column} = {column} + 1 WHERE broadcast_id = ?',
-                (broadcast_id,)
+            spec = build_call_spec(
+                number, audio_file, effective_caller_id, timing=timing,
+                amd=request.amd, leave_voicemail=request.leave_voicemail,
+                broadcast_id=broadcast_id, group_name=request.group_name, tag=request.tag,
             )
-            c.commit()
-        finally:
-            c.close()
+            register_call(spec)
+            specs.append(spec)
+        except ValueError as e:
+            logger.error(f"Broadcast {broadcast_id}: skipping invalid number {number}: {e}")
+            bad = CallSpec(
+                call_id=uuid.uuid4().hex, phone_number=sanitize_call_file_value(number)[:40],
+                direction="outbound", audio_file=audio_file, caller_id="",
+                max_ring_time=timing["max_ring_time"], max_retries=timing["max_retries"],
+                retry_delay=timing["retry_delay"], pre_message_delay=timing["pre_message_delay"],
+                amd=False, leave_voicemail=False, broadcast_id=broadcast_id,
+                group_name=request.group_name, tag=request.tag,
+            )
+            register_call(bad)
+            finalize_call(bad.call_id, "failed", error=f"Invalid number: {number}")
 
-    async def make_call(phone_number: str):
-        async with semaphore:
+    c = get_db_connection()
+    try:
+        c.execute('''
+            UPDATE broadcasts SET status = 'processing', caller_id = ?, audio_file = ?, total_numbers = ?
+            WHERE broadcast_id = ?
+        ''', (resolve_caller_id(effective_caller_id), audio_file, len(phone_numbers), broadcast_id))
+        c.commit()
+    finally:
+        c.close()
+
+    for spec in specs:
+        if spec.direction != CallDirection.INTERNAL.value:
             try:
-                call_id = create_call_file(
-                    phone_number,
-                    audio_file,
-                    effective_caller_id,
-                    call_id=f"{broadcast_id}_{uuid.uuid4().hex[:8]}",
-                    pre_message_delay=request.pre_message_delay,
-                    max_ring_time=request.max_ring_time
-                )
+                create_callback_entry(spec.phone_number, audio_file, broadcast_id, request.name)
+            except Exception as cb_err:
+                logger.warning(f"Could not create callback for {spec.phone_number}: {cb_err}")
+    logger.info(f"📞 Broadcast {broadcast_id}: dialling {len(specs)} number(s), "
+                f"up to {broadcast_limit} at a time (system limit {MAX_CONCURRENT_CALLS})")
 
-                save_call_to_db(
-                    call_id,
-                    phone_number,
-                    audio_file,
-                    effective_caller_id,
-                    request.group_name,
-                    broadcast_id
-                )
+    # Dial in list order. dispatch_call() waits for a free slot (system-wide
+    # max_concurrent_calls and this broadcast's concurrent_calls); the short
+    # pause keeps the call setup rate gentle on the SIP trunk.
+    for spec in specs:
+        if await dispatch_call(spec, broadcast_limit):
+            await asyncio.sleep(1)
+    # Completion (status + phone_system_broadcast_completed) happens in
+    # refresh_broadcast() once the last call has actually finished.
+    refresh_broadcast(broadcast_id)
 
-                _bump_broadcast_counter('in_progress')
 
-                await asyncio.sleep(2)
+async def start_broadcast(request: BroadcastRequest) -> dict:
+    """Create a broadcast record and start dialling in the background."""
+    broadcast_id = uuid.uuid4().hex
+    logger.info(f"Broadcast request: {broadcast_id} - {request.name}")
 
-            except Exception as e:
-                logger.error(f"Error calling {phone_number}: {e}")
-                _bump_broadcast_counter('failed')
-    
-    # Execute all calls
-    tasks = [make_call(number) for number in phone_numbers]
-    await asyncio.gather(*tasks)
-    
-    # Mark broadcast as completed
-    cursor.execute('''
-        UPDATE broadcasts 
-        SET status = ?, completed_at = CURRENT_TIMESTAMP 
-        WHERE broadcast_id = ?
-    ''', ('completed', broadcast_id))
-    conn.commit()
-    conn.close()
-    
-    fire_ha_event("broadcast_completed", {
+    total_numbers = len(request.phone_numbers or [])
+    conn = get_db()
+    try:
+        if request.group_name:
+            total_numbers += conn.execute('''
+                SELECT COUNT(*) FROM group_members gm
+                JOIN contact_groups cg ON gm.group_id = cg.id
+                WHERE cg.name = ?
+            ''', (request.group_name,)).fetchone()[0]
+        conn.execute('''
+            INSERT INTO broadcasts (broadcast_id, name, status, total_numbers, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (broadcast_id, request.name, 'initiated', total_numbers, local_now_str()))
+        conn.commit()
+    finally:
+        conn.close()
+
+    _spawn(process_broadcast(broadcast_id, request))
+    fire_ha_event("broadcast_started", {
         "broadcast_id": broadcast_id,
         "name": request.name,
-        "total": len(phone_numbers)
+        "total_numbers": total_numbers,
+        "tag": request.tag,
     })
-    
-    logger.info(f"Broadcast completed: {broadcast_id}")
+    return {"status": "success", "broadcast_id": broadcast_id, "total_numbers": total_numbers}
+
 
 # ============================================================================
 # API ENDPOINTS
@@ -1759,248 +2737,47 @@ async def health():
 
 @app.post("/api/call")
 async def make_call(request: Request):
+    """Place a call. See CallRequest for the accepted fields.
+
+    Returns immediately with the call_id; the outcome arrives later as the
+    phone_system_call_ended Home Assistant event (and in GET /api/calls/{id}).
+    If max_concurrent_calls calls are already in progress the call is queued
+    ("queued": true) and dialled as soon as a slot frees up.
+    """
     try:
         data = await request.json()
-        phone_number = data.get('phone_number', '')
-        message = data.get('message') or data.get('tts_text', '')  # Might be empty!
-        recording_file = data.get('recording_file', '')  # Pre-recorded audio file
-        custom_caller_id = data.get('caller_id', None)
-        # Parameters sent by the HACS integration (default to safe values if absent)
-        max_ring_time = int(data.get('max_ring_time', 45))
-        max_retries = int(data.get('max_retries', 2))
-        pre_message_delay = int(data.get('pre_message_delay', 1))
-
-        logger.info(f"📞 Call request: {phone_number}")
-
-        # Detect call type
-        direction, formatted_number = detect_call_type(phone_number)
-
-        # Determine audio source: recording file OR TTS
-        if recording_file:
-            # Use existing recording file
-            # Extract just the filename without path and extension for Asterisk
-            # e.g. "/var/lib/asterisk/sounds/custom/outbound-123.wav" -> "outbound-123"
-            # or "outbound-123.wav" -> "outbound-123"
-            base_name = os.path.basename(recording_file)
-            # Remove extension
-            audio_file = os.path.splitext(base_name)[0]
-            logger.info(f"🎙️ Using recording file: {recording_file} -> {audio_file}")
-        else:
-            # Generate TTS from message
-            if not message or message.strip() == '':
-                message = "This is a test call from your phone system"
-                logger.warning(f"⚠️ No message provided, using default")
-
-            logger.info(f"📝 Message: {message[:100]}")
-            audio_file = await generate_tts(message)
-
-        # ✅ Validate audio file
-        if not audio_file:
-            logger.error("❌ No audio file, using beep")
-            audio_file = "beep"
-
-        logger.info(f"🔊 Using audio file: {audio_file}")
-        
-        call_id = str(uuid.uuid4())
-        
-        
-        # ✅ FLEXIBLE CALLER ID LOGIC
-        # Priority: 1. Custom from request, 2. Default DID from DB, 3. Environment, 4. Config file
-        if custom_caller_id:
-            # Use caller ID from API request
-            caller_number = custom_caller_id
-            logger.info(f"🆔 Using CUSTOM Caller ID from request: {caller_number}")
-        else:
-            # Try to get default DID from database (system settings)
-            caller_number = get_default_did()
-            if caller_number:
-                logger.info(f"🆔 Using DEFAULT DID from settings: {caller_number}")
-            else:
-                # Fallback to environment variable
-                caller_number = os.getenv('CALLER_NUMBER', '')
-
-                # If not in env, try to get from add-on config
-                if not caller_number:
-                    try:
-                        with open('/data/options.json', 'r') as f:
-                            options = json.load(f)
-                            caller_number = options.get('sip_trunk', {}).get('caller_number', '')
-                    except (FileNotFoundError, json.JSONDecodeError, KeyError):
-                        pass
-
-                if caller_number:
-                    logger.info(f"🆔 Using Caller ID from addon config: {caller_number}")
-                else:
-                    logger.warning(f"⚠️ No default DID or caller ID configured")
-        
-        # Ensure E.164 format
-        if caller_number and not caller_number.startswith('+'):
-            caller_number = f'+{caller_number}'
-
-        # Sanitize every user-influenced value that goes into the spool file so
-        # a CR/LF cannot inject additional call-file directives (RCE via the
-        # caller_id / recording_file request fields).
-        caller_number = sanitize_call_file_value(caller_number)
-        formatted_number = sanitize_call_file_value(formatted_number)
-        audio_file = sanitize_call_file_value(audio_file)
-
-        # Build channel based on direction
-        channel = get_channel_string(direction, formatted_number)
-        
-        # Set caller ID
-        if direction == CallDirection.INTERNAL:
-            callerid_line = f'CallerID: "Internal" <100>'
-        else:
-            # For external calls, use the determined caller ID
-            if not caller_number:
-                logger.warning("⚠️ No caller ID configured! Calls may fail or show unknown caller.")
-                # Use a generic caller ID - trunk provider may override this
-                callerid_line = 'CallerID: "Phone System" <0000000000>'
-            else:
-                callerid_line = f'CallerID: {caller_number}'
-        
-        # Check if AMD is enabled
-        amd_enabled = is_amd_enabled()
-
-        # Create call file
-        call_file_content = f"""Channel: {channel}
-{callerid_line}
-MaxRetries: {max_retries}
-RetryTime: 60
-WaitTime: {max_ring_time}
-Context: outbound-playback
-Extension: s
-Priority: 1
-Setvar: AUDIO_FILE={audio_file}
-Setvar: CALL_ID={call_id}
-Setvar: PHONE_NUMBER={formatted_number}
-Setvar: CALL_DIRECTION={direction}
-Setvar: PRE_MESSAGE_DELAY={pre_message_delay}
-Setvar: CUSTOM_CALLERID={caller_number or ''}
-Setvar: AMD_ENABLED={1 if amd_enabled else 0}
-Setvar: VOICEMAIL_LEAVE_MESSAGE={1 if is_voicemail_message_enabled() else 0}
-"""
-
-        logger.info(f"📡 Channel: {channel}")
-        logger.info(f"📍 Direction: {direction}")
-        logger.info(f"📞 Final Caller ID: {caller_number or 'Not configured'}")
-
-        # Write call file
-        temp_file = f"/tmp/{call_id}.call"
-        final_file = f"/var/spool/asterisk/outgoing/{call_id}.call"
-
-        with open(temp_file, 'w') as f:
-            f.write(call_file_content)
-
-        # Set permissions - asterisk needs to read this file
-        os.chmod(temp_file, 0o644)
-        os.rename(temp_file, final_file)
-        
-        logger.info(f"✅ Call initiated: {call_id}")
-
-        # ✅ ADD THIS - Save call to database
-        save_call_to_db(
-            call_id=call_id,
-            phone_number=formatted_number,  # The number being called
-            audio_file=audio_file,
-            caller_id=caller_number,        # The caller ID being used
-            group_name=None,
-            broadcast_id=None
+        if not isinstance(data, dict):
+            raise ValueError("Request body must be a JSON object")
+        return await start_call(
+            phone_number=str(data.get('phone_number', '')),
+            message=data.get('message'),
+            tts_text=data.get('tts_text'),
+            recording_file=data.get('recording_file'),
+            caller_id=data.get('caller_id'),
+            max_ring_time=data.get('max_ring_time'),
+            max_retries=data.get('max_retries'),
+            retry_delay=data.get('retry_delay'),
+            pre_message_delay=data.get('pre_message_delay'),
+            amd=data.get('amd'),
+            leave_voicemail=data.get('leave_voicemail'),
+            tag=data.get('tag'),
         )
-
-        # Skip callback creation for internal extension calls (SIP devices don't call back)
-        if direction == CallDirection.INTERNAL:
-            logger.info(f"📞 Internal call to extension {formatted_number} - skipping callback creation")
-        else:
-            # Create callback entry so recipient can call back and hear the message
-            try:
-                conn = get_db()
-                cursor = conn.cursor()
-                # Normalize recipient number for matching
-                normalized_recipient = ''.join(c for c in formatted_number if c.isdigit())
-                if len(normalized_recipient) > 10:
-                    normalized_recipient = normalized_recipient[-10:]
-                expires_at = (datetime.now() + timedelta(days=7)).isoformat()
-
-                # Get full audio path for callback
-                full_audio_path = f"/var/lib/asterisk/sounds/custom/{audio_file}.wav" if not audio_file.startswith('/') else audio_file
-
-                cursor.execute('''
-                    INSERT INTO broadcast_callbacks
-                    (caller_id, audio_file, broadcast_id, broadcast_name, expires_at, enabled)
-                    VALUES (?, ?, ?, ?, ?, 1)
-                ''', (normalized_recipient, full_audio_path, call_id, f"Call to {formatted_number}", expires_at))
-                conn.commit()
-                conn.close()
-                logger.info(f"📞 Callback created for {normalized_recipient}")
-            except Exception as cb_err:
-                logger.warning(f"Could not create callback: {cb_err}")
-
-        return {
-            "status": "success",
-            "call_id": call_id,
-            "direction": direction,
-            "phone_number": formatted_number,
-            "caller_id": caller_number
-        }
-        
     except ValueError as e:
         logger.error(f"❌ Invalid input: {e}")
         return {"status": "error", "message": str(e)}
     except Exception as e:
         logger.error(f"❌ Call error: {e}")
         return {"status": "error", "message": str(e)}
+
+
 @app.post("/api/broadcast")
-async def create_broadcast(request: BroadcastRequest, background_tasks: BackgroundTasks):
+async def create_broadcast(request: BroadcastRequest):
     """Create and start a broadcast"""
     try:
-        broadcast_id = uuid.uuid4().hex
-        logger.info(f"Broadcast request: {broadcast_id} - {request.name}")
-        
-        # Count total numbers
-        total_numbers = len(request.phone_numbers or [])
-        if request.group_name:
-            conn = get_db()
-            cursor = conn.cursor()
-            cursor.execute('''
-                SELECT COUNT(*) FROM group_members gm
-                JOIN contact_groups cg ON gm.group_id = cg.id
-                WHERE cg.name = ?
-            ''', (request.group_name,))
-            total_numbers += cursor.fetchone()[0]
-            conn.close()
-        
-        # Save broadcast to database
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO broadcasts 
-            (broadcast_id, name, status, total_numbers)
-            VALUES (?, ?, ?, ?)
-        ''', (broadcast_id, request.name, 'initiated', total_numbers))
-        conn.commit()
-        conn.close()
-        
-        # Start broadcast in background
-        background_tasks.add_task(process_broadcast, broadcast_id, request)
-        
-        fire_ha_event("broadcast_started", {
-            "broadcast_id": broadcast_id,
-            "name": request.name,
-            "total_numbers": total_numbers
-        })
-        
-        return {
-            "status": "success",
-            "broadcast_id": broadcast_id,
-            "total_numbers": total_numbers
-        }
-        
+        return await start_broadcast(request)
     except Exception as e:
         logger.error(f"Error creating broadcast: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
-
 
 
 @app.post("/api/call_status")
@@ -2046,7 +2823,7 @@ async def update_call_status(call_id: str, status: str):
                 cursor.execute('''
                     UPDATE call_history 
                     SET status = ?, is_voicemail = ?, 
-                        ended_at = CURRENT_TIMESTAMP,
+                        ended_at = datetime('now','localtime'),
                         duration = ?
                     WHERE call_id = ?
                 ''', (status, is_voicemail, duration, call_id))
@@ -2054,8 +2831,8 @@ async def update_call_status(call_id: str, status: str):
                 # No CDR found yet, just mark as completed
                 cursor.execute('''
                     UPDATE call_history 
-                    SET status = ?, ended_at = CURRENT_TIMESTAMP,
-                        duration = (julianday(CURRENT_TIMESTAMP) - julianday(started_at)) * 86400
+                    SET status = ?, ended_at = datetime('now','localtime'),
+                        duration = (julianday('now','localtime') - julianday(started_at)) * 86400
                     WHERE call_id = ?
                 ''', (status, call_id))
             
@@ -2073,7 +2850,7 @@ async def update_call_status(call_id: str, status: str):
         elif status in ("hangup", "failed"):
             cursor.execute('''
                 UPDATE call_history 
-                SET status = ?, ended_at = CURRENT_TIMESTAMP
+                SET status = ?, ended_at = datetime('now','localtime')
                 WHERE call_id = ?
             ''', (status, call_id))
             
@@ -2140,13 +2917,13 @@ async def get_active_calls():
         cursor = conn.cursor()
         cursor.execute('''
             SELECT call_id, phone_number, caller_id, status, audio_file,
-                   strftime('%s', 'now') - strftime('%s', started_at) as duration_seconds,
-                   started_at
+                   strftime('%s', 'now', 'localtime') - strftime('%s', started_at) as duration_seconds,
+                   started_at, attempts, tag
             FROM call_history
-            WHERE status IN ('initiated', 'ringing', 'answered')
+            WHERE status IN ('queued', 'initiated', 'ringing', 'answered', 'retrying')
             ORDER BY started_at DESC
         ''')
-        
+
         active_calls = []
         for row in cursor.fetchall():
             active_calls.append({
@@ -2156,7 +2933,9 @@ async def get_active_calls():
                 "status": row[3],
                 "audio_file": row[4],
                 "duration": row[5],
-                "started_at": row[6]
+                "started_at": row[6],
+                "attempts": row[7] or 0,
+                "tag": row[8]
             })
         
         conn.close()
@@ -2165,6 +2944,15 @@ async def get_active_calls():
     except Exception as e:
         logger.error(f"Error getting active calls: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/calls/{call_id}")
+async def get_call(call_id: str):
+    """Status and outcome of one call (same fields as the phone_system_call_* events)."""
+    row = get_call_row(call_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Call not found")
+    return call_event_payload(row, is_final=row["status"] not in PENDING_CALL_STATUSES)
+
 
 @app.get("/api/broadcasts")
 async def list_broadcasts():
@@ -2416,97 +3204,65 @@ async def delete_group(group_name: str):
 # ... rest of your code including hangup_call stays the same
 @app.post("/api/calls/{call_id}/hangup")
 async def hangup_call(call_id: str):
-    """Hangup an active call"""
-    # CRITICAL: Print immediately to bypass any logging buffer issues
-    print(f"========== HANGUP ENDPOINT HIT: {call_id} ==========", flush=True)
-    
+    """Cancel a queued call, or hang up a call that is dialling/ringing/connected."""
     try:
         logger.info(f"Hangup requested for call_id: {call_id}")
-        
-        # Step 1: Try to delete the call file
-        spool_dir = "/var/spool/asterisk/outgoing"
+        row = get_call_row(call_id)
+
+        # A queued call has not reached Asterisk yet: cancelling it is enough,
+        # dispatch_call() sees the status change and never dials it.
+        if row is not None and row["status"] == "queued":
+            finalize_call(call_id, "cancelled", error="cancelled by user")
+            return {"status": "success", "message": "Queued call cancelled"}
+
+        # 1. Remove the call file so Asterisk does not dial (or retry) it.
         deleted_file = False
-        
-        print(f"Checking spool directory: {spool_dir}", flush=True)
-        
         try:
-            files = os.listdir(spool_dir)
-            print(f"Files in spool: {files}", flush=True)
-            
-            for filename in files:
-                print(f"Checking file: {filename}", flush=True)
+            for filename in os.listdir(ASTERISK_SPOOL):
                 if call_id in filename:
-                    file_path = os.path.join(spool_dir, filename)
-                    os.remove(file_path)
+                    os.remove(os.path.join(ASTERISK_SPOOL, filename))
                     logger.info(f"Deleted call file: {filename}")
-                    print(f"DELETED FILE: {filename}", flush=True)
                     deleted_file = True
-                    break
         except Exception as e:
-            error_msg = f"Could not delete call file: {e}"
-            logger.warning(error_msg)
-            print(error_msg, flush=True)
-        
-        # Step 2: Try to hangup active channels - UPDATED to catch ringing
-        result = subprocess.run(
-            ['asterisk', '-rx', 'core show channels concise'],
-            capture_output=True,
-            text=True,
-            check=False
+            logger.warning(f"Could not delete call file: {e}")
+
+        # 2. Hang up the live channel. Calls from this add-on carry the call_id
+        #    as their accountcode, so we hang up exactly this call.
+        #    concise format: Channel!Context!Exten!Prio!State!App!Data!CallerID!Accountcode!...
+        result = await asyncio.to_thread(
+            subprocess.run, ['asterisk', '-rx', 'core show channels concise'],
+            capture_output=True, text=True, check=False, timeout=10,
         )
-
-        logger.info(f"Channels output: {result.stdout}")
-
-        channel = None
-        for line in result.stdout.split('\n'):
-            # Match ANY trunk_main channel - remove context requirement
-            if 'trunk_main' in line:
-                parts = line.split('!')
-                if parts:
-                    channel = parts[0]
-                    state = parts[4] if len(parts) > 4 else 'Unknown'
-                    context = parts[1] if len(parts) > 1 else 'Unknown'
-                    logger.info(f"Found channel: {channel} (Context: {context}, State: {state})")
-                    print(f"FOUND CHANNEL: {channel} (Context: {context}, State: {state})", flush=True)
-                    break
+        channels = [line.split('!') for line in result.stdout.split('\n') if line.strip()]
+        channel = next((p[0] for p in channels if len(p) > 8 and p[8] == call_id), None)
+        if channel is None:
+            # Legacy call without an accountcode: only act when the choice is
+            # unambiguous, never hang up some other caller's call.
+            candidates = [p[0] for p in channels
+                          if len(p) > 1 and p[1] == 'outbound-playback' and len(p) > 8 and not p[8]]
+            if len(candidates) == 1:
+                channel = candidates[0]
 
         if channel:
-            hangup_result = subprocess.run(
-                ['asterisk', '-rx', f'channel request hangup {channel}'],
-                capture_output=True,
-                text=True,
-                check=False
+            hangup_result = await asyncio.to_thread(
+                subprocess.run, ['asterisk', '-rx', f'channel request hangup {channel}'],
+                capture_output=True, text=True, check=False, timeout=10,
             )
-    
-            logger.info(f"Hangup command: channel request hangup {channel}")
-            logger.info(f"Hangup result: {hangup_result.stdout}")
-            print(f"Hangup executed on {channel}: {hangup_result.stdout}", flush=True)
-        
-        # Step 3: Update database
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute('''
-            UPDATE call_history 
-            SET status = 'hangup', ended_at = CURRENT_TIMESTAMP
-            WHERE call_id = ?
-        ''', (call_id,))
-        conn.commit()
-        conn.close()
-        
-        print(f"Database updated for {call_id}", flush=True)
-        
+            logger.info(f"Hangup {channel}: {hangup_result.stdout.strip()}")
+
+        # 3. Record the outcome (fires phone_system_call_ended with result
+        #    "cancelled"). A CDR that arrives afterwards is ignored.
+        finalize_call(call_id, "cancelled", error="hung up by user")
+
         if deleted_file or channel:
-            print("========== HANGUP SUCCESS ==========", flush=True)
             return {"status": "success", "message": "Call hangup requested"}
-        else:
-            print("========== HANGUP: NO ACTIVE CALL FOUND ==========", flush=True)
-            return {"status": "error", "message": "Call not found or already ended"}
-            
+        return {"status": "error", "message": "Call not found or already ended"}
+
     except Exception as e:
-        error_msg = f"Error hanging up call: {e}"
-        logger.error(error_msg)
-        print(f"========== HANGUP ERROR: {error_msg} ==========", flush=True)
+        logger.error(f"Error hanging up call: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
 # ============================================================================
 # RECORDINGS MANAGEMENT ENDPOINTS
 # ============================================================================
@@ -3216,7 +3972,11 @@ async def get_call_settings():
         return {
             "amd_enabled": amd_enabled,
             "voicemail_leave_message": voicemail_leave_message,
-            "default_caller_id": default_caller_id
+            "default_caller_id": default_caller_id,
+            # Read-only defaults from the add-on Configuration tab; the
+            # dashboard pre-fills its call/broadcast forms with these.
+            "call_timing": CALL_TIMING,
+            "max_concurrent_calls": MAX_CONCURRENT_CALLS,
         }
 
     except Exception as e:
@@ -3236,10 +3996,10 @@ async def update_call_settings(request: dict):
             amd_value = 'true' if request['amd_enabled'] else 'false'
             cursor.execute('''
                 INSERT INTO settings (key, value, updated_at)
-                VALUES ('amd_enabled', ?, CURRENT_TIMESTAMP)
+                VALUES ('amd_enabled', ?, datetime('now','localtime'))
                 ON CONFLICT(key) DO UPDATE SET
                     value = excluded.value,
-                    updated_at = CURRENT_TIMESTAMP
+                    updated_at = datetime('now','localtime')
             ''', (amd_value,))
             logger.info(f"✅ AMD enabled set to: {amd_value}")
 
@@ -3248,10 +4008,10 @@ async def update_call_settings(request: dict):
             vm_value = 'true' if request['voicemail_leave_message'] else 'false'
             cursor.execute('''
                 INSERT INTO settings (key, value, updated_at)
-                VALUES ('voicemail_leave_message', ?, CURRENT_TIMESTAMP)
+                VALUES ('voicemail_leave_message', ?, datetime('now','localtime'))
                 ON CONFLICT(key) DO UPDATE SET
                     value = excluded.value,
-                    updated_at = CURRENT_TIMESTAMP
+                    updated_at = datetime('now','localtime')
             ''', (vm_value,))
             logger.info(f"✅ Leave message on voicemail set to: {vm_value}")
 
@@ -3300,10 +4060,10 @@ async def update_setting(key: str, request: dict):
 
         cursor.execute('''
             INSERT INTO settings (key, value, updated_at)
-            VALUES (?, ?, CURRENT_TIMESTAMP)
+            VALUES (?, ?, datetime('now','localtime'))
             ON CONFLICT(key) DO UPDATE SET
                 value = excluded.value,
-                updated_at = CURRENT_TIMESTAMP
+                updated_at = datetime('now','localtime')
         ''', (key, str(value)))
 
         conn.commit()
@@ -3592,6 +4352,74 @@ async def get_sip_status():
     except Exception as e:
         logger.error(f"Error getting SIP status: {e}")
         return {"status": "error", "message": str(e)}
+
+
+# Cached so Home Assistant sensors polling /api/status don't hammer the CLI.
+_sip_status_cache = {"at": 0.0, "value": None}
+
+
+def _query_sip_registration() -> dict:
+    """Blocking: ask Asterisk whether the SIP trunk is registered and reachable."""
+    registry = subprocess.run(['asterisk', '-rx', 'sip show registry'],
+                              capture_output=True, text=True, timeout=10).stdout
+    peers = subprocess.run(['asterisk', '-rx', 'sip show peer trunk_main'],
+                           capture_output=True, text=True, timeout=10).stdout
+    trunk_configured = bool((OPTIONS.get("sip_trunk") or {}).get("enabled"))
+    registered = "Registered" in registry
+    status_line = next((l for l in peers.splitlines() if l.strip().startswith("Status")), "")
+    return {
+        "configured": trunk_configured,
+        "registered": registered,
+        "reachable": "OK" in status_line,
+        "peer_status": status_line.split(":", 1)[1].strip() if ":" in status_line else None,
+    }
+
+
+async def get_cached_sip_registration(max_age: float = 10.0) -> dict:
+    now = datetime.now().timestamp()
+    if _sip_status_cache["value"] is None or now - _sip_status_cache["at"] > max_age:
+        try:
+            _sip_status_cache["value"] = await asyncio.to_thread(_query_sip_registration)
+        except Exception as e:
+            logger.warning(f"SIP status check failed: {e}")
+            _sip_status_cache["value"] = {"configured": None, "registered": False,
+                                          "reachable": False, "peer_status": None,
+                                          "error": str(e)}
+        _sip_status_cache["at"] = now
+    return _sip_status_cache["value"]
+
+
+@app.get("/api/status")
+async def get_system_status():
+    """One-call summary for the Home Assistant sensors.
+
+    sip:   trunk registration/reachability
+    calls: active/queued counts and the configured limit
+    last_call: the most recently finished call (same fields as the
+               phone_system_call_ended event), or null
+    """
+    sip = await get_cached_sip_registration()
+    conn = get_db()
+    try:
+        last = conn.execute('''
+            SELECT * FROM call_history
+            WHERE ended_at IS NOT NULL AND result IS NOT NULL
+            ORDER BY ended_at DESC, id DESC LIMIT 1
+        ''').fetchone()
+    finally:
+        conn.close()
+    return {
+        "version": ADDON_VERSION,
+        "sip": sip,
+        "calls": {
+            "active": count_active_calls(),
+            "queued": count_queued_calls(),
+            "max_concurrent": MAX_CONCURRENT_CALLS,
+        },
+        "last_call": call_event_payload(last) if last is not None else None,
+        "call_timing": CALL_TIMING,
+        "timezone": os.environ.get("TZ") or "UTC",
+    }
 
 
 @app.post("/api/sip/reload")
@@ -3969,4 +4797,4 @@ async def get_recent_attacks():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8088, log_level="info")
+    uvicorn.run(app, host="0.0.0.0", port=8088, log_level=LOG_LEVEL_NAME)

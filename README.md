@@ -1,129 +1,167 @@
 # Advanced Phone System for Home Assistant
 
-A professional VoIP phone system add-on for Home Assistant with Flowroute integration, enabling automated calls and broadcast messaging.
+A VoIP phone system add-on for Home Assistant, built on Asterisk. Make phone
+calls and broadcasts from automations, detect voicemail, schedule calls, and get
+the result of every call back as a Home Assistant event.
 
-## 🎯 Features
+📖 **Full documentation:** [DOCS.md](DOCS.md) (also on the add-on's
+*Documentation* tab) · 📝 [Changelog](CHANGELOG.md)
 
-- **Automated Calls** - Trigger calls from any Home Assistant automation
-- **Text-to-Speech** - Dynamic TTS with sensor values
-- **Broadcast System** - Send messages to multiple numbers simultaneously
-- **Contact Groups** - Organize and manage phone number lists
-- **Web Interface** - User-friendly dashboard for management
-- **Call History** - Track all calls with detailed logs
-- **Flowroute Support** - Pre-configured for Flowroute (works with any SIP provider)
+## Features
 
-## 📋 Requirements
+- **Calls from automations**: text-to-speech or recordings, with sensor values in the message
+- **Call results in Home Assistant**: `phone_system_call_ended` tells you if a call was answered, went to voicemail, or wasn't reached
+- **Voicemail detection (AMD)**: leave the message after the beep, or hang up; set per call
+- **Broadcasts**: call a contact group or a list, with a summary event when the last call has finished
+- **Retries & queueing**: one set of timing defaults, plus a system-wide limit on concurrent calls
+- **Sensors**: active calls, last call result, SIP trunk registered
+- **Scheduled calls**: one-off or repeating, in your Home Assistant timezone
+- **Callback playback**: recipients can call back to hear the message again
+- **Internal extensions**: SIP phones and paging speakers on your network
+- **Web dashboard** on port 8088, with optional login
+- **SIP security**: fail2ban auto-blocking
+- Works with Flowroute, Twilio, VoIP.ms, Vonage, Bandwidth or any SIP provider
+- **TTS engines**: Google, Piper, or any Home Assistant TTS entity
 
-- Home Assistant OS, Supervised, or Container
-- SIP trunk provider (Flowroute, Twilio, VoIP.ms, etc.)
-- Active phone number from your provider
+## Requirements
 
-## 🚀 Installation
+- Home Assistant OS or Supervised (the add-on needs the Supervisor)
+- A SIP trunk and phone number from a provider
 
-### Prerequisites
-- Home Assistant OS, Supervised, or Container
-- SSH access to Home Assistant
-- Flowroute account (or any SIP provider)
+## Installation
 
-### Step 1: Add Custom Repository (30 seconds)
+### 1. Add the repository
 
-1. In Home Assistant, go to **Settings** → **Add-ons** → **Add-on Store**
-2. Click the **⋮** menu (three dots, top right)
-3. Select **Repositories**
-4. Add this URL: `https://github.com/btzll1412/ha-advanced-phone-system`
-5. Click **Add** → **Close**
+1. **Settings → Add-ons → Add-on Store**
+2. **⋮** (top right) → **Repositories**
+3. Add `https://github.com/btzll1412/ha-advanced-phone-system` → **Add** → **Close**
 
-### Step 2: Install the Add-on (2 minutes)
+### 2. Install and configure the add-on
 
-1. Refresh the Add-on Store page
-2. Scroll down to find **"Advanced Phone System"**
-3. Click on it
-4. Click **Install**
-5. Wait for installation to complete
+1. Refresh the store, open **Advanced Phone System**, click **Install**.
+2. On the **Configuration** tab fill in `sip_trunk` (every option has a
+   description there; see [DOCS.md](DOCS.md#configuration-options)):
 
-### Step 3: Install Custom Integration (2 minutes)
+   ```yaml
+   sip_trunk:
+     enabled: true
+     provider: flowroute
+     host: us-east-nj.sip.flowroute.com
+     port: 5060
+     username: "YOUR_TECH_PREFIX"
+     password: "YOUR_SIP_PASSWORD"
+     caller_number: "+12125550000"
+   ```
 
-### The add-on includes a Home Assistant integration for automation services. Install it via SSH:
+3. **Start** the add-on and watch the **Log** tab for
+   `Advanced Phone System is READY!`
+4. Open the dashboard at `http://homeassistant.local:8088`.
+
+### 3. Install the integration (services, events → sensors)
+
+The integration lives in this repository under
+`custom_components/advanced_phone_system`. Copy that folder into your Home
+Assistant `config/custom_components/` folder — for example from the
+**Terminal & SSH** add-on:
+
 ```bash
-### SSH into Home Assistant:
-ssh root@homeassistant.local
+cd /tmp && rm -rf phone-src && git clone --depth 1 https://github.com/btzll1412/ha-advanced-phone-system phone-src && mkdir -p /config/custom_components && rm -rf /config/custom_components/advanced_phone_system && cp -r phone-src/custom_components/advanced_phone_system /config/custom_components/ && rm -rf phone-src
+```
 
-# Create directory and copy integration:
-mkdir -p /config/custom_components
-cp -r /addons/ha-advanced-phone-system/custom_components/advanced_phone_system /config/custom_components/
+(Or copy the folder over Samba / the File editor.)
 
-## Verify it was copied
-ls /config/custom_components/advanced_phone_system/
+Then add to `configuration.yaml`:
 
-You should see: __init__.py, manifest.json, services.yaml
-Step 4: Configure Home Assistant (1 minute)
-Add to your /config/configuration.yaml:
-yamladvanced_phone_system:
-  host: "localhost"
+```yaml
+advanced_phone_system:
+  host: localhost
   port: 8088
-## Step 5: Restart Home Assistant
-bashha core restart
-Or use: Settings → System → Restart
-Step 6: Configure the Add-on
+  # only if web_auth is enabled in the add-on:
+  # username: admin
+  # password: !secret phone_system_password
+```
 
-Go to Settings → Add-ons → Advanced Phone System
-Click the Configuration tab
-Enter your Flowroute credentials:
+and restart Home Assistant. You should now have the
+`advanced_phone_system.*` actions and three entities:
+`sensor.phone_system_active_calls`, `sensor.phone_system_last_call` and
+`binary_sensor.phone_system_sip_registered`.
 
-sip_trunk:
-  enabled: true
-  provider: "flowroute"
-  host: "sip.flowroute.com"
-  port: 5060
-  username: "YOUR_ACCESS_KEY"
-  password: "YOUR_SECRET_KEY"
-  from_domain: ""
+> When updating the add-on, copy the integration folder again — 1.2.0 added
+> `sensor.py` and `binary_sensor.py`.
 
-extensions:
-  - number: "100"
-    name: "Home Assistant"
-    secret: "CHANGE_THIS_PASSWORD"
+### 4. Make a test call
 
-web_auth:
-  enabled: false
+**Developer Tools → Actions**:
 
-tts_engine: "google_translate"
-max_concurrent_calls: 5
-log_level: "info"
-
-Click Save
-
-Step 7: Start the Add-on
-
-Go to the Info tab
-Click Start
-Watch the Log tab
-Wait for: "Advanced Phone System is READY!"
-
-Step 8: Verify Installation
-Check services are available:
-
-Go to Developer Tools → Services
-Search for advanced_phone_system
-You should see 4 services:
-
-advanced_phone_system.make_call
-advanced_phone_system.create_broadcast
-advanced_phone_system.call_with_sensor
-advanced_phone_system.create_group
-
-
-
-Access Web UI:
-
-Open: http://homeassistant.local:8088
-You should see the dashboard
-
-Step 9: Make Your First Test Call
-service: advanced_phone_system.make_call
+```yaml
+action: advanced_phone_system.make_call
 data:
-  phone_number: "+1234567890"  # YOUR phone number
+  phone_number: "+12125551234"   # your phone
   tts_text: "Hello! This is a test call from Home Assistant."
-  caller_id: "Home Assistant"
-✅ Installation Complete!
-If the call goes through, everything is working. Check the Logs tab if you encounter issues.
+```
+
+## Quick examples
+
+**Call with a sensor value, no retries, hang up on voicemail:**
+
+```yaml
+action: advanced_phone_system.call_with_sensor
+data:
+  phone_number: "+12125551234"
+  message: "Freezer alarm. It is {{ states('sensor.freezer_temperature') }} degrees."
+  max_retries: 0
+  amd: true
+  leave_voicemail: false
+  tag: freezer
+```
+
+**React to the result:**
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: phone_system_call_ended
+    event_data:
+      tag: freezer
+conditions:
+  - "{{ trigger.event.data.result != 'answered' }}"
+actions:
+  - action: notify.mobile_app_phone
+    data:
+      message: "Freezer call was not answered ({{ trigger.event.data.result }})"
+```
+
+**Broadcast to a group:**
+
+```yaml
+action: advanced_phone_system.create_broadcast
+data:
+  name: Storm warning
+  group_name: Family
+  tts_text: "Severe storm warning for our area tonight."
+```
+
+More examples — escalation chains, waiting for a call's result in a script,
+alerting when the phone line drops — are in
+[DOCS.md](DOCS.md#automation-examples).
+
+## Key settings
+
+| Option | Default | What it does |
+|---|---|---|
+| `call_timing` | 45 s ring, 2 retries, 60 s apart, 1 s delay | Timing for every call; can be overridden per call |
+| `max_concurrent_calls` | 5 | Calls in progress at once; extra calls queue |
+| `tts_engine` / `tts_entity` | Google | `piper` or `home_assistant` to use a Home Assistant TTS voice |
+| `tts_cache_days` | 7 | How long unused generated speech is kept |
+| `recordings_path` | `/data/recordings` | Under `/data`, `/share` or `/media` |
+| `timezone` | *(empty)* | Empty = Home Assistant's timezone |
+| `web_auth` | off | Login for the dashboard and API |
+
+See [DOCS.md](DOCS.md) for all options, events, the REST API and
+troubleshooting.
+
+## Support
+
+Open an issue on
+[GitHub](https://github.com/btzll1412/ha-advanced-phone-system/issues). Please
+include the add-on log (set `log_level: debug` first).

@@ -1,0 +1,88 @@
+configuration:
+  sip_trunk:
+    name: SIP trunk
+    description: Your SIP provider account. Required for calls to outside phone numbers.
+    fields:
+      enabled:
+        name: Enabled
+        description: Turn the SIP trunk on.
+      provider:
+        name: Provider
+        description: Your SIP provider (custom works with any provider).
+      host:
+        name: Host
+        description: Provider SIP server, e.g. us-east-nj.sip.flowroute.com
+      port:
+        name: Port
+        description: SIP port, usually 5060.
+      username:
+        name: Username
+        description: "SIP username (Flowroute: tech prefix)."
+      password:
+        name: Password
+        description: SIP password.
+      from_domain:
+        name: From domain
+        description: Optional SIP From domain. Defaults to the host.
+      caller_number:
+        name: Caller number
+        description: Fallback caller ID when no default DID is set in the dashboard.
+  extensions:
+    name: Extensions
+    description: Internal SIP phones/speakers (number 2-4 digits, name, secret, optional caller_id and static host).
+  contact_groups:
+    name: Contact groups
+    description: >-
+      Groups to create at start-up. Missing groups are created and missing numbers added;
+      nothing is ever removed. Groups with no numbers are ignored.
+  web_auth:
+    name: Web login
+    description: Protect the dashboard and API with a username and password (the HA integration then needs them too).
+  tts_engine:
+    name: Text-to-speech engine
+    description: >-
+      google_translate (free, needs internet), piper (Home Assistant's Piper voice)
+      or home_assistant (any HA TTS entity, set TTS entity).
+  tts_entity:
+    name: TTS entity
+    description: TTS entity for piper/home_assistant, e.g. tts.piper. Empty with piper means tts.piper.
+  tts_cache_days:
+    name: Keep TTS audio (days)
+    description: Delete generated TTS audio not used for this many days. 0 keeps it forever.
+  recordings_path:
+    name: Recordings folder
+    description: Where recordings and TTS audio are stored. Must be under /data, /share or /media.
+  max_concurrent_calls:
+    name: Max concurrent calls
+    description: Most outbound calls in progress at once (all calls and broadcasts together). Extra calls wait in a queue.
+  call_timing:
+    name: Call timing
+    description: Defaults for every call. Values sent with a single call override these.
+    fields:
+      max_ring_time:
+        name: Max ring time (seconds)
+        description: How long each attempt rings before giving up.
+      max_retries:
+        name: Max retries
+        description: Extra attempts if nobody answers, the line is busy or the call fails (0 = try once).
+      retry_delay:
+        name: Retry delay (seconds)
+        description: Wait between attempts.
+      pre_message_delay:
+        name: Pre-message delay (seconds)
+        description: Silence after the call is answered before the message plays.
+  log_level:
+    name: Log level
+    description: Detail of the API service log.
+  recording_extension:
+    name: Recording extension
+    description: Extension number phones dial to record and play messages.
+  recording_password:
+    name: Recording PIN
+    description: PIN for the recording extension.
+  timezone:
+    name: Timezone
+    description: IANA timezone such as America/New_York. Leave empty to use Home Assistant's timezone.
+  security:
+    name: SIP security
+    description: fail2ban protection for the SIP port (ban after failed logins, allow/block lists).
